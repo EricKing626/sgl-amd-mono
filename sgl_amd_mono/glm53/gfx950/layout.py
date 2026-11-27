@@ -62,19 +62,29 @@ INDEX_KEYS_PER_TASK = 64
 INDEX_SEL_SLICES = 64
 INDEX_CAND_STAGE_CAP = 16384
 # radix digits of the sliced top-k; a row has a slice per this many keys (rounded up),
-# at most INDEX_SEL_SLICES
+# up to the slices that let every row of the launch select in one round of the grid,
+# and past that a slice per INDEX_SEL_SLICE_CAP keys (the radix keys a slice holds in
+# LDS), at most INDEX_SEL_SLICES
 INDEX_SEL_DIGITS = 6
 INDEX_SEL_SLICE_KEYS = 1024
+INDEX_SEL_SLICE_CAP = 16384
 
 
-def select_slices(bound, minimum=min, maximum=max):
-    """(slices, keys a slice) of a row of ``bound`` keys: runs of the row's keys in
-    position order, none empty (one for an empty row). The kernel calls it on traced
-    Int32 with ``fx.min`` and ``fx.max``, the CPU test on ints."""
+def round_slices(rows: int) -> int:
+    """The most slices a row of a ``rows``-row launch takes while every row's slices
+    fit in one round of the grid."""
+    return min(INDEX_SEL_SLICES, BLOCKS // rows)
+
+
+def select_slices(bound, rows, minimum=min, maximum=max):
+    """(slices, keys a slice) of a row of ``bound`` keys in a ``rows``-row launch: runs
+    of the row's keys in position order, none empty (one for an empty row). The kernel
+    calls it on traced Int32 with ``fx.min`` and ``fx.max``, the CPU test on ints."""
     n = minimum(
-        (bound + INDEX_SEL_SLICE_KEYS - 1) // INDEX_SEL_SLICE_KEYS, INDEX_SEL_SLICES
+        (bound + INDEX_SEL_SLICE_KEYS - 1) // INDEX_SEL_SLICE_KEYS, round_slices(rows)
     )
-    n = maximum(n, 1)
+    n = maximum(n, (bound + INDEX_SEL_SLICE_CAP - 1) // INDEX_SEL_SLICE_CAP)
+    n = maximum(minimum(n, INDEX_SEL_SLICES), 1)
     return n, (bound + n - 1) // n
 
 

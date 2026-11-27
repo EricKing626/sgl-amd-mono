@@ -69,8 +69,8 @@ TP_SIZES = (4, 8)
 TP_WIDTHS = {4: (2, 4, 8, 12)}
 # the rows MXFP4 experts on MXFP8 rows (GLM-5.2, the FP4 MFMA) launch up to at a TP
 # size: past them the launches lose to SGLang's path (100K keys, 4 rows a request,
-# ms a token: TP8 12 rows 3.69 against 3.94, 16 rows 4.75 against 4.11; TP4 8 rows
-# 3.77 against 4.22, 12 rows 5.33 against 4.66)
+# ms a token: TP8 12 rows 3.45 against 3.94, 16 rows 4.39 against 4.11; TP4 8 rows
+# 3.63 against 4.22, 12 rows 5.01 against 4.66)
 NATIVE_FP4_ROWS = {4: 8, 8: 12}
 
 

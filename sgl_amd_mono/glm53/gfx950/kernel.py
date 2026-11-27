@@ -131,6 +131,7 @@ from .layout import (
     INDEX_KEYS_PER_TASK,
     INDEX_Q_ROWS,
     INDEX_SEL_DIGITS,
+    INDEX_SEL_SLICE_CAP,
     INDEX_SEL_SLICES,
     INDEX_TILE,
     N_QKV_A,
@@ -158,6 +159,7 @@ from .layout import (
     fp8_kv_upper_pair_lane,
     fp8_pe_upper_pair_lane,
     layout,
+    round_slices,
     sample_wave_batches,
     select_slices,
     sparse_keys_per_task,
@@ -507,7 +509,7 @@ def build_glm5_monokernel(
     # loads (the build's registers come out worse with it ahead)
     PLANNED = index_paged and S > 4
     assert not PLANNED or use_atom_kv_cache
-    PLAN_WORDS = (5 + 2 * S + 3) // 4 * 4 if PLANNED else 0
+    PLAN_WORDS = (5 + 4 * S + 3) // 4 * 4 if PLANNED else 0
     # MI355X's 160 KiB a workgroup; up to 8 rows the arena stays within 128 KiB
     assert WORK_WORDS + PLAN_WORDS <= (32768 if S <= 8 else 40960), (
         "keep static LDS below the MI355X per-workgroup budget"
@@ -2944,6 +2946,64 @@ def build_glm5_monokernel(
         SCORE_ROWS = 1 if S == 1 else 2 if S == 2 else 4
         # bits a row of score_groups' first rows: a row index
         FIRST_BITS = 3 if S <= 8 else 4
+        PAGE_WORDS = index_block_bytes // 4
+        BATCH_PAGES = 8
+        BATCH_WORDS = BATCH_PAGES * PAGE_WORDS
+        # a CTA scores at least SCORE_PAGES pages of a request, or all of them
+        SCORE_PAGES = 2
+        # runs go to CTAs S .. G - 1: the q_norm CTAs (with the rows' index-key and
+        # cache tasks) score nothing
+        SCORE_CTAS = G - S
+        # a request's runs from this CTA on (past the q_norm and uk CTAs' work)
+        SCORE_BASE = 101
+        # planned launches' groups of rows score at once on their own CTAs when each
+        # can take enough of them: no run past a block id a thread
+        RUN_CAP = min(THREADS, X_WORDS - BATCH_WORDS - SCORE_ROWS * 2 * 64)
+
+        def score_splits(bounds, leads, sizes):
+            """Each row's (CTAs, first run's CTA past S) as the lead of a group of rows
+            (``bounds``: the rows' index bounds; ``leads``, ``sizes``: score_groups').
+            When every group can take CTAs for runs of at most RUN_CAP pages, spanning
+            at most two of each of its rows' slices (2 runs a slice), the groups split
+            the scoring CTAs in proportion to their pages and score at once; else each
+            group's runs take every scoring CTA, a group after another."""
+            pages, needs = [], []
+            total_pages, total_need = fx.Int32(0), fx.Int32(0)
+            for r in range_constexpr(S):
+                leads_r = ((leads >> r) & 1) != 0
+                n_r = fx.Int32((sizes >> (r * 3)) & fx.Int64(7))
+                bound_g = bounds[r]
+                for j in range_constexpr(r + 1, min(r + SCORE_ROWS, S)):
+                    bound_g = (n_r == j - r + 1).select(bounds[j], bound_g)
+                pg = leads_r.select(
+                    (bound_g + index_block_size - 1) // index_block_size, fx.Int32(0)
+                )
+                slices, _ = select_slices(bound_g, S, fx.min, fx.max)
+                need = fx.min(
+                    (pg + SCORE_PAGES - 1) // SCORE_PAGES,
+                    fx.max(2 * slices, (pg + RUN_CAP - 1) // RUN_CAP),
+                )
+                need = leads_r.select(fx.max(need, fx.Int32(1)), fx.Int32(0))
+                pages.append(pg)
+                needs.append(need)
+                total_pages = total_pages + pg
+                total_need = total_need + need
+            split = total_need <= SCORE_CTAS
+            extra = fx.Int32(SCORE_CTAS) - total_need
+            out, before = [], fx.Int32(0)
+            for r in range_constexpr(S):
+                c_r = needs[r] + extra * pages[r] // fx.max(total_pages, fx.Int32(1))
+                out.append(
+                    (
+                        split.select(c_r, fx.Int32(SCORE_CTAS)),
+                        split.select(
+                            (SCORE_BASE - S + before) % SCORE_CTAS,
+                            fx.Int32((SCORE_BASE - S + r * (G // S)) % SCORE_CTAS),
+                        ),
+                    )
+                )
+                before = before + c_r
+            return out
 
         def score_groups(bounds, page_of, slot_of):
             """Bit s of the first value: row s leads a group of rows scored together,
@@ -3019,6 +3079,11 @@ def build_glm5_monokernel(
                 for r in range_constexpr(S):
                     lds_st(plan, 5 + r, p_bound[r])
                     lds_st(plan, 5 + S + r, p_req[r])
+            p_splits = score_splits(p_bound, p_leads, p_sizes)
+            if tid == 0:
+                for r in range_constexpr(S):
+                    lds_st(plan, 5 + 2 * S + r, p_splits[r][0])
+                    lds_st(plan, 5 + 3 * S + r, p_splits[r][1])
             gpu.barrier()
 
         if const_expr(PLANNED):
@@ -3658,19 +3723,13 @@ def build_glm5_monokernel(
             WAVE_ROWS = 2 if PAIRED else 1
             ROW_WAVES = WAVES // SCORE_ROWS
             SET_WAVES = WAVES * WAVE_ROWS // SCORE_ROWS
-            PAGE_WORDS = index_block_bytes // 4
-            BATCH_PAGES = 8
-            BATCH_WORDS = BATCH_PAGES * PAGE_WORDS
             BATCH_LOADS = (BATCH_WORDS + 4 * THREADS - 1) // (4 * THREADS)
-            # a CTA scores at least SCORE_PAGES pages of a request, or all of them
-            SCORE_PAGES = 2
-            # runs go to CTAs S .. G - 1: the q_norm CTAs (with the rows' index-key and
-            # cache tasks) score nothing
-            SCORE_CTAS = G - S
             MAX_RUN_PAGES = max(
                 SCORE_PAGES,
                 (index_max_seq // index_block_size + SCORE_CTAS - 1) // SCORE_CTAS,
             )
+            if const_expr(PLANNED):
+                MAX_RUN_PAGES = max(MAX_RUN_PAGES, RUN_CAP)
             BT_OFF = BATCH_WORDS  # the run's block ids, after the batch
             # from 4 rows, after them: the run's first-digit counts, 64 bins a (row,
             # slice segment); a run spans at most two of a row's slices
@@ -3728,8 +3787,6 @@ def build_glm5_monokernel(
             assert SCORE_ROWS * INDEX_Q_ROWS // 2 <= BATCH_WORDS
             assert SCORE_ROWS * INDEX_HEADS <= LDS_KEYS
             kw = fx.recast_iter(fx.Int32, xs)
-            # a request's runs from this CTA on (past the q_norm and uk CTAs' work)
-            SCORE_BASE = 101
 
             def plan_bound(i):
                 """Row i's index bound."""
@@ -3742,6 +3799,19 @@ def build_glm5_monokernel(
                 if const_expr(PLANNED):
                     return _uniform(lds_ld(plan, 5 + S + i))
                 return _uniform(index_request(i))
+
+            def score_split(lead):
+                """(CTAs, first run's CTA past S) of the group of rows row ``lead`` leads:
+                score_splits' when planned, else every scoring CTA."""
+                if const_expr(PLANNED):
+                    return (
+                        _uniform(lds_ld(plan, 5 + 2 * S + lead)),
+                        _uniform(lds_ld(plan, 5 + 3 * S + lead)),
+                    )
+                return (
+                    fx.Int32(SCORE_CTAS),
+                    (SCORE_BASE - S + lead * (G // S)) % SCORE_CTAS,
+                )
 
             def fetch_batch(page0, n_pages):
                 """This thread's words of the run's pages page0 .. page0 + n_pages - 1
@@ -3810,22 +3880,18 @@ def build_glm5_monokernel(
                 )
                 return words
 
-            def with_new_keys(ws, k0, new_bounds):
+            def with_new_keys(ws, k0, new_bounds, new_span):
                 """A group's words (keys k0 .. k0 + 15) with the keys this launch writes (key
-                new_bounds[r] - 1 of each row r of the request) taken from their rows'
-                index_k8 pairs: the FP8 values and scale as cached, before the cache store
-                is visible."""
-                key = k0 + lane % 16
-                r_new = fx.Int32(-1)
-                near = fx.Int32(0)
-                for r in range_constexpr(S):
-                    pos = new_bounds[r] - 1
-                    r_new = (key == pos).select(fx.Int32(r), r_new)
-                    near = near | ((pos >= k0) & (pos < k0 + 16)).select(
-                        fx.Int32(1), fx.Int32(0)
-                    )
+                new_bounds[r] - 1 of each row r of the request, all within ``new_span``)
+                taken from their rows' index_k8 pairs: the FP8 values and scale as cached,
+                before the cache store is visible."""
+                new_lo, new_hi = new_span
                 w0, w1, w2, w3, w4, w5, w6, w7, w8 = ws
-                if _uniform(near) != 0:
+                if (new_hi >= k0) & (new_lo < k0 + 16):
+                    key = k0 + lane % 16
+                    r_new = fx.Int32(-1)
+                    for r in range_constexpr(S):
+                        r_new = (key == new_bounds[r] - 1).select(fx.Int32(r), r_new)
                     items = [
                         8 * k32 + 2 * (lane // 16) + j
                         for k32 in range(INDEX_DIM // 32)
@@ -3854,10 +3920,10 @@ def build_glm5_monokernel(
                     w8 = mine.select(got[8][0], w8)
                 return [w0, w1, w2, w3, w4, w5, w6, w7, w8]
 
-            def group_accs(ws, g, key_lo, n_rows, qf, new_bounds):
+            def group_accs(ws, g, key_lo, n_rows, qf, new_bounds, new_span):
                 """Group g's (16 keys from key_lo + 16 g; words ``ws``) head-half
                 accumulators for the wave's ``n_rows`` rows, and the keys' scales."""
-                ws = with_new_keys(ws, key_lo + g * 16, new_bounds)
+                ws = with_new_keys(ws, key_lo + g * 16, new_bounds, new_span)
                 accs = [
                     [
                         fx.Vector.filled(4, 0.0, fx.Float32),
@@ -3965,18 +4031,16 @@ def build_glm5_monokernel(
                     bound_g = fx.max(bound_g, bounds[r])
                 bound_g = _uniform(bound_g)
                 n_pages = (bound_g + index_block_size - 1) // index_block_size
-                runs = fx.min(
-                    fx.Int32(SCORE_CTAS), (n_pages + SCORE_PAGES - 1) // SCORE_PAGES
-                )
+                ctas, first_run = score_split(s0)
+                runs = fx.min(ctas, (n_pages + SCORE_PAGES - 1) // SCORE_PAGES)
                 per = (n_pages + runs - 1) // runs
-                first_run = (SCORE_BASE - S + s0 * (G // S)) % SCORE_CTAS
                 run = (fx.Int32(bid) - S + (SCORE_CTAS - first_run)) % SCORE_CTAS
                 p_lo = run * per
                 p_hi = fx.min(p_lo + per, n_pages)
-                # from 4 rows, when every scoring CTA has a run, runs differ by at
-                # most a page
+                # from 4 rows, when every one of the group's CTAs has a run, runs
+                # differ by at most a page
                 if const_expr(PAIRED):
-                    even = runs == SCORE_CTAS
+                    even = runs == ctas
                     p_lo = even.select(run * n_pages // runs, p_lo)
                     p_hi = even.select((run + 1) * n_pages // runs, p_hi)
                 if (fx.Int32(bid) >= S) & (run < runs) & (p_lo < p_hi):
@@ -4141,6 +4205,13 @@ def build_glm5_monokernel(
                         )
                         for r in range(S)
                     ]
+                    new_lo = fx.Int32(index_max_seq)
+                    new_hi = fx.Int32(-1)
+                    for r in range_constexpr(S):
+                        live_r = (fx.Int32(r) >= c0) & (fx.Int32(r) < s0 + n)
+                        new_lo = fx.min(new_lo, live_r.select(new_bounds[r] - 1, new_lo))
+                        new_hi = fx.max(new_hi, live_r.select(new_bounds[r] - 1, new_hi))
+                    new_span = (_uniform(new_lo), _uniform(new_hi))
                     if const_expr(PAIRED):
                         # each wave set's waves split the run's 16-key groups; a wave's
                         # groups load straight into registers, DEPTH ahead
@@ -4159,7 +4230,7 @@ def build_glm5_monokernel(
                         # row's slice after the one holding the run's first key
                         seg1 = []
                         for _row, bound_w, _live in rows_w:
-                            _, per_w = select_slices(bound_w, fx.min, fx.max)
+                            _, per_w = select_slices(bound_w, S, fx.min, fx.max)
                             seg1.append((key_lo // per_w + 1) * per_w)
                         second = lane >= 32
                         seg = (
@@ -4176,7 +4247,7 @@ def build_glm5_monokernel(
                             DEPTH on once its MFMAs have read them (the scale moved out first)."""
                             g = g_lo + gi * SET_WAVES
                             accs, k_scale = group_accs(
-                                ws, g, key_lo, WAVE_ROWS, qf, new_bounds
+                                ws, g, key_lo, WAVE_ROWS, qf, new_bounds, new_span
                             )
                             if const_expr(refill is not None):
                                 k_scale = _fresh(k_scale.bitcast(fx.Int32)).bitcast(
@@ -4204,6 +4275,7 @@ def build_glm5_monokernel(
                                     gi,
                                     None,
                                 )
+                        stamp("index_score", bid, 5)
                         # each live row's counts, a pair of bins a thread: pairs 0-31 its
                         # first slice segment's, 32-63 its second's (a later run's LDS
                         # stores also wait here for every wave's last block-id read)
@@ -4386,10 +4458,20 @@ def build_glm5_monokernel(
             # position order, then the prefix's keys above the threshold, then its ties.
             # the keys a slice holds at most, as radix keys in LDS, in chunks of SEL_CHUNK
             SLICE_KEYS = (
-                ((index_max_seq + SEL_SLICES - 1) // SEL_SLICES + SEL_CHUNK - 1)
+                (
+                    max((index_max_seq + SEL_SLICES - 1) // SEL_SLICES, INDEX_SEL_SLICE_CAP)
+                    + SEL_CHUNK
+                    - 1
+                )
                 // SEL_CHUNK
                 * SEL_CHUNK
             )
+            # the scoring runs a slice's keys touch at most, read 16 a pass
+            FIRST_DIGIT_RUNS = (
+                -(-(SCORE_CTAS // round_slices(S) + 2) // (THREADS // 32))
+                * (THREADS // 32)
+            )
+            assert FIRST_DIGIT_RUNS <= 2 * (THREADS // 32)
             DIGITS = ((26, 6), (20, 6), (14, 6), (8, 6), (2, 6), (0, 2))
             assert len(DIGITS) == INDEX_SEL_DIGITS
             HIST_PAIRS = 32  # a slice's 64 counts, two 16-bit counts a pair
@@ -4655,36 +4737,39 @@ def build_glm5_monokernel(
                 n_rows = fx.Int32((sizes >> (fx.Int64(lead) * 3)) & fx.Int64(7))
                 bound_g = bound + lead + n_rows - 1 - s
                 n_pg = (bound_g + index_block_size - 1) // index_block_size
-                runs = fx.min(
-                    fx.Int32(SCORE_CTAS), (n_pg + SCORE_PAGES - 1) // SCORE_PAGES
-                )
+                ctas, _ = score_split(lead)
+                runs = fx.min(ctas, (n_pg + SCORE_PAGES - 1) // SCORE_PAGES)
                 per_g = (n_pg + runs - 1) // runs
-                even = runs == SCORE_CTAS
+                even = runs == ctas
 
                 p0 = lo // index_block_size
                 r0 = even.select(((p0 + 1) * runs - 1) // n_pg, p0 // per_g)
-                # thread: run r0 + tid / 32 (r0's when that run starts past the slice),
-                # pair tid % 32 of the run's segment in this slice: its second when the
-                # run starts in the slice before
-                i = fx.Int32(tid) // HIST_PAIRS
-                p_lo = even.select((r0 + i) * n_pg // runs, (r0 + i) * per_g)
-                mine = p_lo <= (hi - 1) // index_block_size
-                run = mine.select(r0 + i, r0)
-                seg = (mine & (p_lo * index_block_size < lo)).select(
-                    fx.Int32(1), fx.Int32(0)
-                )
-                w = poll(
-                    [
+                # thread: runs r0 + tid / 32 and 16 on (r0's when that run starts past
+                # the slice), pair tid % 32 of the run's segment in this slice: its
+                # second when the run starts in the slice before
+                specs, mines = [], []
+                for q in range_constexpr(FIRST_DIGIT_RUNS // (THREADS // HIST_PAIRS)):
+                    i = fx.Int32(tid) // HIST_PAIRS + q * (THREADS // HIST_PAIRS)
+                    p_lo = even.select((r0 + i) * n_pg // runs, (r0 + i) * per_g)
+                    mine = p_lo <= (hi - 1) // index_block_size
+                    run = mine.select(r0 + i, r0)
+                    seg = (mine & (p_lo * index_block_size < lo)).select(
+                        fx.Int32(1), fx.Int32(0)
+                    )
+                    specs.append(
                         (
                             mb("score_hist"),
                             ((s * G + run) * 2 + seg) * HIST_PAIRS
                             + fx.Int32(tid) % HIST_PAIRS,
                             1,
                         )
-                    ],
-                    batch=1,
-                )[0][0]
-                lds_st(red_i, tid, mine.select(w, fx.Int32(0)))
+                    )
+                    mines.append(mine)
+                got = poll(specs, batch=len(specs))
+                w = fx.Int32(0)
+                for q in range_constexpr(len(specs)):
+                    w = w + mines[q].select(got[q][0], fx.Int32(0))
+                lds_st(red_i, tid, w)
                 if tid < 64:
                     lds_st(stot, tid, fx.Int32(0))
                 gpu.barrier()
@@ -4762,7 +4847,7 @@ def build_glm5_monokernel(
             max_slices = fx.Int32(0)
             for r in range_constexpr(S):
                 max_slices = fx.max(
-                    max_slices, select_slices(index_bound(r), fx.min, fx.max)[0]
+                    max_slices, select_slices(index_bound(r), S, fx.min, fx.max)[0]
                 )
             interleave = _uniform(max_slices) * S <= G
             for t in range(start("index_slice"), S * SEL_SLICES, G):
@@ -4770,7 +4855,7 @@ def build_glm5_monokernel(
                 s = interleave.select(t % S, t // SEL_SLICES)
                 c = interleave.select(t // S, t % SEL_SLICES)
                 bound = _uniform(index_bound(s))
-                n_sl, per = select_slices(bound, fx.min, fx.max)
+                n_sl, per = select_slices(bound, S, fx.min, fx.max)
                 # the timeline's task: the row's slice, whatever the CTA
                 t = s * SEL_SLICES + c
                 if (bound > 0) & (c < n_sl):
