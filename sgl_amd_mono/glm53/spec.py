@@ -95,6 +95,9 @@ SGLANG_READS = {
     "srt/arg_groups/fields/*.py": (
         "page_size",
         "enable_hisparse",
+        "enable_lmcache",
+        "enable_flexkv",
+        "disaggregation_decode_enable_offload_kvcache",
         "expert_distribution_recorder_mode",
         "kv_cache_dtype",
         "speculative_algorithm",
@@ -314,6 +317,10 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
         or cfg.speculative_num_draft_tokens != cfg.speculative_num_steps + 1
     ):
         reasons.append("MTP verifies one draft chain: topk 1, draft tokens = steps + 1")
+    # HiCache keeps SGLang's device DSA pool and loads a layer before its getters
+    # return; the other offloads are untested
+    if cfg.enable_lmcache or cfg.enable_flexkv or cfg.disaggregation_decode_enable_offload_kvcache:  # fmt: skip
+        reasons.append("KV offload other than HiCache")
     why = _quant_reason(getattr(hf_config, "quantization_config", None) or {})
     if why is not None:
         reasons.append(why)
@@ -550,6 +557,7 @@ class _Built:
         )
 
         pool = get_token_to_kv_pool()
+        # every launch: the getter waits for HiCache's H2D load of the layer
         kv = pool.get_key_buffer(L.i)
         # a layer that reuses the previous top-k keeps no index cache
         idx = pool.get_index_k_with_scale_buffer(L.i) if L.w.index is not None else None
@@ -778,7 +786,7 @@ SPEC = MonoSpec(
     devices={
         "gfx950": DeviceLimits(widths=ROWS, tp_sizes=TP_SIZES, resident_blocks=BLOCKS)
     },
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
+    features=frozenset({Feature.SPECULATIVE_DECODING, Feature.KV_OFFLOAD}),
     requires=Requirements(
         dtypes=frozenset({"bfloat16"}),
         attention_backends=frozenset({"dsa"}),

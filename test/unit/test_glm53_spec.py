@@ -41,9 +41,15 @@ GLM53 = SimpleNamespace(
     architectures=["GlmMoeDsaForCausalLM"],
 )
 # the server arguments the spec reads before load: no speculative decoding
-CFG = SimpleNamespace(page_size=None, speculative_algorithm=None)
+NO_OFFLOAD = dict(
+    enable_lmcache=False,
+    enable_flexkv=False,
+    disaggregation_decode_enable_offload_kvcache=False,
+)
+CFG = SimpleNamespace(page_size=None, speculative_algorithm=None, **NO_OFFLOAD)
 # MTP: SGLang's GLM-5.3 default draft chain (NEXTN resolves to EAGLE)
 MTP = SimpleNamespace(
+    **NO_OFFLOAD,
     page_size=None,
     speculative_algorithm="EAGLE",
     speculative_eagle_topk=1,
@@ -426,6 +432,22 @@ def test_the_layer_check_poisons_only_this_steps_index_scales():
     # the FP8 values stay, so only the scale of a key read from the cache changes
     values = slice(0, check.INDEX_VALUE_BYTES)
     assert torch.equal(pages[:, values], before[:, values])
+
+
+@pytest.mark.parametrize(
+    "offload, refused",
+    [
+        (None, False),
+        ("enable_lmcache", True),
+        ("enable_flexkv", True),
+        ("disaggregation_decode_enable_offload_kvcache", True),
+    ],
+)
+def test_hicache_is_the_kv_offload_served(offload, refused):
+    assert registry.Feature.KV_OFFLOAD in glm53.SPEC.features
+    cfg = SimpleNamespace(**{**vars(MTP), **({offload: True} if offload else {})})
+    reasons = glm53._config_disable_reasons(cfg, GLM53)
+    assert reasons == (["KV offload other than HiCache"] if refused else [])
 
 
 def test_config_reasons_name_each_mismatch():

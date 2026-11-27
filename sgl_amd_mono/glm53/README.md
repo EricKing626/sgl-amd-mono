@@ -5,6 +5,10 @@ TP 4 or 8, through SGLang's monokernel interface (RFC sgl-project/sglang#43949).
 launch, and the final norm, LM head and logits all-gather are one more (the tail). The NextN draft's steps run on the
 same launches. SGLang's forward runs prefill, extend and the wider steps.
 
+With HiCache (`--enable-hierarchical-cache`) the launches read and write SGLang's device DSA pool as without it, and
+each launch takes its layer's caches from the pool's getters, which wait for HiCache's load of that layer. The other
+KV offloads (LMCache, FlexKV, the decode side's offload) keep SGLang's forward.
+
 ## Widths
 
 A step's rows are its requests times their tokens (1 in decode, the MTP draft tokens in verify). A step runs at the

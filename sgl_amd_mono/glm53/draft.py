@@ -661,7 +661,7 @@ SPEC = MonoSpec(
             widths=target.ROWS, tp_sizes=target.TP_SIZES, resident_blocks=BLOCKS
         )
     },
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
+    features=frozenset({Feature.SPECULATIVE_DECODING, Feature.KV_OFFLOAD}),
     # the launcher checks the target's requirements; the draft-step wrapper checks
     # a draft step's attention backend against these
     requires=Requirements(attention_backends=DRAFT_ATTENTION_BACKENDS),
