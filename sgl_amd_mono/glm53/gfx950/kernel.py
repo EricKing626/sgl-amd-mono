@@ -2054,6 +2054,9 @@ def build_glm5_monokernel(
             if lane < TOP_K:
                 lds_st(scr, lane, e)
 
+        # one-shot's W - 1 full pushes saturate XGMI only on long rows
+        TWO_SHOT = W > 1 and S > (4 if W > 4 else 8)
+
         def peer_reduce(region, t, residual, out_fn, tile=ROW_TILE):
             """Push BF16 partials to every peer, then sum them in rank order.
 
@@ -2062,6 +2065,8 @@ def build_glm5_monokernel(
             region_base = fx.Int64(SY[region]) + fx.Int64(peer_slot) * fx.Int64(
                 SY["_part_stride"]
             )
+            if const_expr(TWO_SHOT):
+                return peer_reduce_owner(region_base, t, residual, out_fn, tile)
             if const_expr(W > 1):
                 if wave < W:
                     # above 4 rows a destination takes more than 64 pairs: four
@@ -2112,6 +2117,73 @@ def build_glm5_monokernel(
                     t0 = t0 + parts[src][0]
                     t1 = t1 + parts[src][1]
                 out_fn(s, row, r0 + t0, r1 + t1)
+
+        def peer_reduce_owner(region_base, t, residual, out_fn, tile):
+            """peer_reduce through rank t % W: every rank pushes its partials to
+            that owner only, which sums them in rank order and pushes the BF16
+            result (what out_fn rounds to anyway) to the other ranks, a quarter
+            of one-shot's peer bytes at the cost of a second hop.  A non-owner's
+            region slot `owner` of tile t receives only the result."""
+            per = 4 if tile % 4 == 0 else 2
+            item_count = S * tile // per
+            owner = t % W
+            own = sym + region_base
+
+            def push():
+                for batch in range_constexpr((item_count + 63) // 64):
+                    item = lane + batch * 64
+                    if item < item_count:
+                        si = item // (tile // per)
+                        ri = (item % (tile // per)) * per
+                        put_bf(
+                            peer_dst + region_base,
+                            (rank * S + si) * HIDDEN + t * tile + ri,
+                            [lds_ld(outs, si * tile + ri + j) for j in range(per)],
+                            CM_SYS,
+                        )
+
+            if wave == owner:
+                push()
+            gpu.barrier()
+            if rank == owner:
+                if tid < S * tile // 2:
+                    s = tid // (tile // 2)
+                    r = (tid % (tile // 2)) * 2
+                    row = t * tile + r
+                    if const_expr(callable(residual)):
+                        r0, r1 = residual(s, row)
+                    specs = [
+                        (own, ((src * S + s) * HIDDEN + row) // 2, 1)
+                        for src in range(W)
+                    ]
+                    if const_expr(not callable(residual)):
+                        specs.append((residual, (s * HIDDEN + row) // 2, 1))
+                    got = poll(specs, "one-as")
+                    parts = [bf2_f32(v[0]) for v in got[:W]]
+                    if const_expr(not callable(residual)):
+                        r0, r1 = bf2_f32(got[W][0])
+                    t0 = fx.Float32(0.0)
+                    t1 = fx.Float32(0.0)
+                    for src in range_constexpr(W):
+                        t0 = t0 + parts[src][0]
+                        t1 = t1 + parts[src][1]
+                    v0, v1 = bf2_f32(bf16_pair(r0 + t0, r1 + t1).bitcast(fx.Int32))
+                    lds_st(outs, s * tile + r, v0)
+                    lds_st(outs, s * tile + r + 1, v1)
+                    out_fn(s, row, v0, v1)
+                gpu.barrier()
+                if (wave < W) & (wave != owner):
+                    push()
+            else:
+                if tid < S * tile // 2:
+                    s = tid // (tile // 2)
+                    r = (tid % (tile // 2)) * 2
+                    row = t * tile + r
+                    got = poll(
+                        [(own, ((owner * S + s) * HIDDEN + row) // 2, 1)], "one-as"
+                    )
+                    v0, v1 = bf2_f32(got[0][0])
+                    out_fn(s, row, v0, v1)
 
         def dcp_merge_latent(s, t):
             if const_expr(D == 1):
