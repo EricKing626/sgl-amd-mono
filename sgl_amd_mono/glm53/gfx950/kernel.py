@@ -7291,6 +7291,19 @@ def build_glm5_monokernel(
                         put(mb("midqs"), qb, qs)
             elif const_expr(MID_MXFP8):
                 assert DN_BLK <= WAVES * N_DN_TILES
+                # CTAs past their last up/gate round get here early: wave 0 waits
+                # on every other up/gate tile of the task's blocks, one pair a lane,
+                # so eight waves do not spin on whole blocks meanwhile
+                pre_poll(
+                    64,
+                    lambda j: (
+                        mb("mid"),
+                        fx.min(t + (j % WAVES) * N_DN_TILES, DN_BLK - 1) * 128
+                        + (j // WAVES) * (128 // (64 // WAVES))
+                        + 128 // (64 // WAVES)
+                        - 1,
+                    ),
+                )
                 qb = t + wave * N_DN_TILES
                 if qb < DN_BLK:
                     q0, q1, qs = quant_mxfp8(*get2(mb("mid"), qb * 128 + lane * 2))
