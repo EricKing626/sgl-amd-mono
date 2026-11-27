@@ -7444,19 +7444,24 @@ def build_glm5_monokernel(
 
             if const_expr(DEDUP):
                 dd_units = DN_KU * _uniform(lds_ld(jobs, 0))  # live units a row group
-                cur = pre
-                for b0 in range_constexpr(0, DD_UPW, DN_BATCH):
-                    now = cur
-                    if const_expr(b0 + DN_BATCH < DD_UPW):
-                        cur = [
-                            u_dd(m)
-                            for m in range(
-                                b0 + DN_BATCH, min(b0 + 2 * DN_BATCH, DD_UPW)
-                            )
-                        ]
-                    # a batch past the step's expert groups has no products
-                    if (wave % DN_WPR) + b0 * DN_WPR < dd_units:
+
+                def dd_live(b0):
+                    return (wave % DN_WPR) + b0 * DN_WPR < dd_units
+
+                def dd_batches(b0, now):
+                    """Batch b0 (live) and, nested, the live ones after it: past the
+                    step's expert groups a wave stops loading."""
+                    nb = b0 + DN_BATCH
+                    if const_expr(nb < DD_UPW):
+                        nxt = [u_dd(m) for m in range(nb, min(nb + DN_BATCH, DD_UPW))]
                         dd_products(now)
+                        if dd_live(nb):
+                            dd_batches(nb, nxt)
+                    else:
+                        dd_products(now)
+
+                if dd_live(0):
+                    dd_batches(0, pre)
                 gpu.barrier()
                 # a column's units are a wave's in the one-row-a-wave form when the
                 # wave segment (DN_UPW units) covers a whole row, else halves of it
