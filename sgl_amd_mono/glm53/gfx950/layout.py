@@ -257,11 +257,15 @@ def layout(
         ("prob", samples * MOE_SLOTS * pair_bytes),
         ("mid", samples * MOE_SLOTS * inter * pair_bytes),
         # mid's FP8 blocks (four values a pair) and their scales; MXFP4: eight
-        # values a pair, an E8M0 code a 32
+        # values a pair, an E8M0 code a 32; MXFP8: an E8M0 a 32
         ("midq", samples * MOE_SLOTS * inter // 4 * pair_bytes),
         (
             "midqs",
-            samples * MOE_SLOTS * inter // (32 if act_fp4 else 128) * pair_bytes,
+            samples
+            * MOE_SLOTS
+            * inter
+            // (32 if act_fp4 or native_fp4_mfma else 128)
+            * pair_bytes,
         ),
         ("ugp", BLOCKS * samples * 2 * UG_TILE * pair_bytes),
         ("xqd", samples * HIDDEN * 4),

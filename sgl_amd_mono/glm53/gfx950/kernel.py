@@ -7180,7 +7180,9 @@ def build_glm5_monokernel(
             # FP8 experts: mid block b (a row's slot's 128 intermediates) is quantized
             # once, by wave k of down task t for b = t + k * N_DN_TILES, and every
             # task reads the FP8 blocks (a quarter of mid's bytes); MXFP4 x MXFP4 alike, to MXFP4
-            # (``quant_mx4``, an eighth of mid's bytes)
+            # (``quant_mx4``, an eighth of mid's bytes); above 4 rows MXFP8 x MXFP4
+            # alike, to MXFP8 and an E8M0 a 32
+            MID_MXFP8 = DEDUP and native_fp4_mfma and not act_fp4
             if const_expr(act_fp4):
                 assert DN_BLK <= WAVES * N_DN_TILES
                 qb = t + wave * N_DN_TILES
@@ -7208,6 +7210,23 @@ def build_glm5_monokernel(
                         put2(mb("midq"), qb * 32 + lane // 2, word, word_n)
                     if lane == 0:
                         put(mb("midqs"), qb, qs)
+            elif const_expr(MID_MXFP8):
+                assert DN_BLK <= WAVES * N_DN_TILES
+                qb = t + wave * N_DN_TILES
+                if qb < DN_BLK:
+                    q0, q1, qs = quant_mxfp8(*get2(mb("mid"), qb * 128 + lane * 2))
+                    w8 = (
+                        fx.Int32(
+                            rocdl.cvt_pk_fp8_f32(T.i32, q0, q1, fx.Int32(0), False)
+                        )
+                        & 0xFFFF
+                    )
+                    word = w8 | (_xshfl(w8, 1) << 16)  # even lanes: values 2 lane .. + 3
+                    word_n = _xshfl(word, 2)
+                    if lane % 4 == 0:
+                        put2(mb("midq"), qb * 32 + lane // 2, word, word_n)
+                    if lane % 16 == 0:
+                        put(mb("midqs"), qb * 4 + lane // 16, qs)
             # the routing is known before up/gate: the first weight batch loads
             # before the mid wait (above 4 rows only with the expert groups)
             if const_expr(DEDUP):
@@ -7247,6 +7266,38 @@ def build_glm5_monokernel(
                 for i in range_constexpr(Q_LD):
                     if tid + i * THREADS < DN_BLK * 16:
                         lds_st(xs, tid + i * THREADS, got[i][0].bitcast(fx.Float32))
+                for i in range_constexpr(C_LD):
+                    if tid + i * THREADS < DN_BLK * 4:
+                        lds_st(
+                            misc,
+                            tid + i * THREADS,
+                            got[Q_LD + i][0].bitcast(fx.Float32),
+                        )
+            elif const_expr(MID_MXFP8):
+                # every block's MXFP8 words, two a load, and its E8M0s
+                Q_LD = (DN_BLK * 16 + THREADS - 1) // THREADS
+                C_LD = (DN_BLK * 4 + THREADS - 1) // THREADS
+                got = poll(
+                    [
+                        (mb("midq"), fx.min(tid + i * THREADS, DN_BLK * 16 - 1) * 2, 2)
+                        for i in range(Q_LD)
+                    ]
+                    + [
+                        (mb("midqs"), fx.min(tid + i * THREADS, DN_BLK * 4 - 1), 1)
+                        for i in range(C_LD)
+                    ]
+                )
+                stamp("down", t, 2)
+                for i in range_constexpr(Q_LD):
+                    j = tid + i * THREADS
+                    if j < DN_BLK * 16:
+                        for e in range_constexpr(2):
+                            w = j * 2 + e
+                            lds_st(
+                                xs,
+                                mxfp8_mid(w // 32) + w % 32,
+                                got[i][e].bitcast(fx.Float32),
+                            )
                 for i in range_constexpr(C_LD):
                     if tid + i * THREADS < DN_BLK * 4:
                         lds_st(
