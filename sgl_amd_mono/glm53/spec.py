@@ -67,14 +67,18 @@ TP_SIZES = (4, 8)
 # the launch widths at a TP size, if not WIDTHS: at TP4 (16 heads a rank) a 16-row
 # launch outgrows the LDS, so a step past 12 rows runs SGLang's path
 TP_WIDTHS = {4: (2, 4, 8, 12)}
-# MXFP4 experts on MXFP8 rows (GLM-5.2, the FP4 MFMA) launch up to 8 rows: their
-# down past 8 rows is not built here
-NATIVE_FP4_ROWS = 8
+# the rows MXFP4 experts on MXFP8 rows (GLM-5.2, the FP4 MFMA) launch up to at a TP
+# size: past them the launches lose to SGLang's path (100K keys, 4 rows a request,
+# ms a token: TP8 12 rows 3.69 against 3.94, 16 rows 4.75 against 4.11; TP4 8 rows
+# 3.77 against 4.22, 12 rows 5.33 against 4.66)
+NATIVE_FP4_ROWS = {4: 8, 8: 12}
 
 
 def tp_widths(tp: int, native_fp4: bool = False) -> tuple:
     widths = TP_WIDTHS.get(tp, WIDTHS)
-    return tuple(w for w in widths if w <= NATIVE_FP4_ROWS) if native_fp4 else widths
+    if not native_fp4:
+        return widths
+    return tuple(w for w in widths if w <= NATIVE_FP4_ROWS[tp])
 
 
 # SGLang's DSA cache on ROCm: 64-token pages

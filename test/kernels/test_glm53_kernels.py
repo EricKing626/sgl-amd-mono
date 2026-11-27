@@ -62,9 +62,11 @@ def _widths() -> dict:
 
 @unittest.skipIf(_gfx950_gpus() < 8, "needs 8 gfx950 GPUs")
 class TestMonoGlm53Kernels(CustomTestCase):
-    def _check(self, *args: str, script: Path = CHECK, max_rows: int = 16) -> None:
+    def _check(self, *args: str, script: Path = CHECK, max_rows=None) -> None:
+        """``max_rows``: the rows a TP size's launches take at most (default 16)."""
         for tp, widths in _widths().items():
-            rows = ",".join(w for w in widths.split(",") if int(w) <= max_rows)
+            cap = (max_rows or {}).get(tp, 16)
+            rows = ",".join(w for w in widths.split(",") if int(w) <= cap)
             cmd = [
                 sys.executable,
                 "-m",

@@ -165,7 +165,7 @@ class _BuildRuntime:
 SPEC_BUILDS = [
     (8, False, [2, 4, 8, 12, 16]),
     (4, False, [2, 4, 8, 12]),
-    (8, True, [2, 4, 8]),
+    (8, True, [2, 4, 8, 12]),
     (4, True, [2, 4, 8]),
 ]
 

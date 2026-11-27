@@ -33,6 +33,8 @@ from sglang.test.test_utils import (
 )
 from transformers import AutoConfig
 
+from sgl_amd_mono import BACKEND
+from sgl_amd_mono.glm53 import spec
 from sgl_amd_mono.glm53.gfx950 import layout
 
 LAUNCH_TIMEOUT = 3600
@@ -42,7 +44,7 @@ MXFP4 = _quant.get("quant_method") == "quark"
 # GLM-5.2's MXFP4 checkpoint keeps its dense MLPs bf16: its MXFP4 experts run MXFP8
 # rows (native_fp4), which launch up to spec.NATIVE_FP4_ROWS rows
 NATIVE_FP4 = MXFP4 and "model.layers.0.mlp.down_proj" in _quant.get("exclude", [])
-MAX_ROWS = 8 if NATIVE_FP4 else 16
+MAX_ROWS = spec.NATIVE_FP4_ROWS[8] if NATIVE_FP4 else 16
 # The normal path scores about 0.97 on GSM8K (thinking on); the bound is for gross
 # failures
 GSM8K_BOUND = 0.90

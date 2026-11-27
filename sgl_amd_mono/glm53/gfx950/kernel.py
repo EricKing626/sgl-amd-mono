@@ -1293,6 +1293,27 @@ def build_glm5_monokernel(
                 )
             )
 
+        def mfma_native(wv, bw, c):
+            """``c`` plus a native_mxfp4 unit's MXFP4 x MXFP8 MFMA, each side scaled by
+            its E8M0 (the activation's at misc word ``wv[2]``)."""
+            raw, weight_scale, activation_scale_word = wv
+            return fx.Vector(
+                rocdl.mfma_scale_f32_16x16x128_f8f6f4(
+                    T.vec(4, T.f32),
+                    [
+                        raw,
+                        lds_mxfp8(bw),
+                        c,
+                        FP4,
+                        0,
+                        0,
+                        weight_scale,
+                        0,
+                        lds_ld(misc, activation_scale_word).bitcast(fx.Int32),
+                    ],
+                )
+            )
+
         def unit_mxfp4_bf16(w_rsrc, s_rsrc, rg, kc, K, b_word, coef, ln=None):
             fmt, weights, factor, _ = unit_mxfp4(
                 w_rsrc, s_rsrc, rg, kc, K, b_word, coef, ln
@@ -1418,26 +1439,7 @@ def build_glm5_monokernel(
                 if const_expr(fmt == "fp4"):
                     c = mfma_fp4(wv, bw, c)
                 if const_expr(fmt == "native_mxfp4"):
-                    raw, weight_scale, activation_scale_word = wv
-                    activation_scale = lds_ld(misc, activation_scale_word).bitcast(
-                        fx.Int32
-                    )
-                    c = fx.Vector(
-                        rocdl.mfma_scale_f32_16x16x128_f8f6f4(
-                            T.vec(4, T.f32),
-                            [
-                                raw,
-                                lds_mxfp8(bw),
-                                c,
-                                4,
-                                0,
-                                0,
-                                weight_scale,
-                                0,
-                                activation_scale,
-                            ],
-                        )
-                    )
+                    c = mfma_native(wv, bw, c)
                 if const_expr(fmt in ("ptpc", "ptpc64")):
                     halves64 = 2 if fmt == "ptpc" else 1
                     for half64 in range_constexpr(halves64):
@@ -6964,13 +6966,27 @@ def build_glm5_monokernel(
                     cm=DN_CM,
                 )
 
-            # Above 4 rows (FP8 or MXFP4 x MXFP4 experts) down streams each expert the step uses
-            # once: a unit (group g, k half h) multiplies the expert's tile with every
-            # column row's mid chunk at its slot of it, and the products go to LDS;
-            # each column's sum is then taken over its units in the order and
-            # the wave segments of the one-row-a-wave form, so it is the same bits.
-            DEDUP = S > 4 and (act_fp4 or not expert_mxfp4) and not dense_experts
+            # Above 4 rows (FP8, MXFP4 x MXFP4 or MXFP8 x MXFP4 experts) down streams each
+            # expert the step uses once: a unit (group g, k half h) multiplies the
+            # expert's tile with every column row's mid chunk at its slot of it, and the
+            # products go to LDS; each column's sum is then taken over its units in the
+            # order and the wave segments of the one-row-a-wave form, so it is the same
+            # bits.
+            DEDUP = (
+                S > 4
+                and (act_fp4 or native_fp4_mfma or not expert_mxfp4)
+                and not dense_experts
+            )
             SLOT0_DN = JOB_SLOT_OFF - JOB_OFF
+
+            def mxfp8_mid(blk):
+                """LDS word of MXFP8 mid block ``blk`` (a (row, slot)'s 128-k step): with
+                DEDUP a (row, slot) a MID_STRIDE, so the columns' rows sit in different
+                banks."""
+                if const_expr(DEDUP):
+                    return blk // DN_KU * MID_STRIDE + blk % DN_KU * 32
+                return blk * 32
+
             ROW_U = MOE_SLOTS * DN_KU  # a row's units
             assert not DEDUP or ROW_U % min(DN_UPW, ROW_U) == 0
             DD_UPW = (DN_KU * MOE_GROUPS + DN_WPR - 1) // DN_WPR
@@ -7014,6 +7030,28 @@ def build_glm5_monokernel(
                         cm=DN_CM,
                     )
                     return unit, live, sl, h
+                if const_expr(native_fp4_mfma):
+                    # the lane's row's MXFP8 mid at its slot and its E8M0s; its route
+                    # weight weighs the column
+                    sb = bo.create_buffer_resource_from_addr(
+                        s_dn + fx.Int64(e) * fx.Int64(DN_S_BYTES),
+                        num_records_bytes=live.select(
+                            fx.Int32(DN_S_BYTES), fx.Int32(0)
+                        ),
+                    )
+                    w_row = lds_ld(dnw, n_sel() * MOE_SLOTS + fx.max(sl, 0))
+                    unit = unit_native_mxfp4(
+                        wb,
+                        sb,
+                        dn_rg + gu,
+                        h,
+                        expert_inter,
+                        mxfp8_mid(blk),
+                        blk * 4 + lane // 16,
+                        lambda w_row=w_row: w_row,
+                        dn_ln,
+                    )
+                    return unit, live, sl, h
                 unit = unit_f8f8(
                     wb,
                     wb,
@@ -7036,6 +7074,8 @@ def build_glm5_monokernel(
                     c = fx.Vector.filled(4, 0.0, fx.Float32)
                     if const_expr(fmt == "fp4"):
                         c = mfma_fp4(wv, bw, c)
+                    elif const_expr(fmt == "native_mxfp4"):
+                        c = mfma_native(wv, bw, c)
                     else:
                         c = mfma_f8f8(wv, bw, c)
                     k = coef()
@@ -7145,7 +7185,7 @@ def build_glm5_monokernel(
                     if blk < DN_BLK:
                         if const_expr(native_fp4_mfma):
                             q0, q1, qs = quant_mxfp8(mids[b][0], mids[b][1])
-                            st_mxfp8(blk * 128 + lane * 2, q0, q1)
+                            st_mxfp8(mxfp8_mid(blk) * 4 + lane * 2, q0, q1)
                             if lane % 16 == 0:
                                 lds_st(
                                     misc,
