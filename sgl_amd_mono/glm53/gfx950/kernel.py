@@ -6544,12 +6544,14 @@ def build_glm5_monokernel(
 
             first_job = []
             stage_xq(list(range(S)), between=lambda: first_job.append(job(0)))
-            cur = first_job[0]
             gpu.barrier()
-            for r in range_constexpr(ROUNDS):
+
+            def ug_rounds(r, cur):
+                """Round r and, nested, the rounds after it while this CTA's group
+                is one of the step's: past them a CTA stops issuing jobs."""
                 live, g, e, pre = cur
                 if const_expr(r + 1 < ROUNDS):
-                    cur = job(r + 1)
+                    nxt = job(r + 1)
                 if live:
                     stamp("ug", r * G + u0, 0)
                     reduce_rows(
@@ -6560,6 +6562,11 @@ def build_glm5_monokernel(
                     gpu.barrier()
                     job_emit(tile0[0], g, e)
                     stamp("ug", r * G + u0, 4)
+                if const_expr(r + 1 < ROUNDS):
+                    if fx.Int32((r + 1) * GPR) + fx.Int32(u0) // TPG < n_groups:
+                        ug_rounds(r + 1, nxt)
+
+            ug_rounds(0, first_job[0])
 
         elif const_expr(S > 1):
             # One eight-intermediate tile per CTA and task round. Shared-expert weights
