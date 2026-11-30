@@ -33,7 +33,6 @@ from sglang.test.test_utils import (
 )
 from transformers import AutoConfig
 
-from sgl_amd_mono import BACKEND
 from sgl_amd_mono.glm53 import spec
 from sgl_amd_mono.glm53.gfx950 import layout
 
