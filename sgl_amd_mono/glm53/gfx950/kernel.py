@@ -4281,8 +4281,12 @@ def build_glm5_monokernel(
                     new_hi = fx.Int32(-1)
                     for r in range_constexpr(S):
                         live_r = (fx.Int32(r) >= c0) & (fx.Int32(r) < s0 + n)
-                        new_lo = fx.min(new_lo, live_r.select(new_bounds[r] - 1, new_lo))
-                        new_hi = fx.max(new_hi, live_r.select(new_bounds[r] - 1, new_hi))
+                        new_lo = fx.min(
+                            new_lo, live_r.select(new_bounds[r] - 1, new_lo)
+                        )
+                        new_hi = fx.max(
+                            new_hi, live_r.select(new_bounds[r] - 1, new_hi)
+                        )
                     new_span = (_uniform(new_lo), _uniform(new_hi))
                     if const_expr(PAIRED):
                         # each wave set's waves split the run's 16-key groups; a wave's
@@ -4531,7 +4535,10 @@ def build_glm5_monokernel(
             # the keys a slice holds at most, as radix keys in LDS, in chunks of SEL_CHUNK
             SLICE_KEYS = (
                 (
-                    max((index_max_seq + SEL_SLICES - 1) // SEL_SLICES, INDEX_SEL_SLICE_CAP)
+                    max(
+                        (index_max_seq + SEL_SLICES - 1) // SEL_SLICES,
+                        INDEX_SEL_SLICE_CAP,
+                    )
                     + SEL_CHUNK
                     - 1
                 )
@@ -4539,10 +4546,9 @@ def build_glm5_monokernel(
                 * SEL_CHUNK
             )
             # the scoring runs a slice's keys touch at most, read 16 a pass
-            FIRST_DIGIT_RUNS = (
-                -(-(SCORE_CTAS // round_slices(S) + 2) // (THREADS // 32))
-                * (THREADS // 32)
-            )
+            FIRST_DIGIT_RUNS = -(
+                -(SCORE_CTAS // round_slices(S) + 2) // (THREADS // 32)
+            ) * (THREADS // 32)
             assert FIRST_DIGIT_RUNS <= 2 * (THREADS // 32)
             DIGITS = ((26, 6), (20, 6), (14, 6), (8, 6), (2, 6), (0, 2))
             assert len(DIGITS) == INDEX_SEL_DIGITS
@@ -7313,7 +7319,9 @@ def build_glm5_monokernel(
                         )
                         & 0xFFFF
                     )
-                    word = w8 | (_xshfl(w8, 1) << 16)  # even lanes: values 2 lane .. + 3
+                    word = w8 | (
+                        _xshfl(w8, 1) << 16
+                    )  # even lanes: values 2 lane .. + 3
                     word_n = _xshfl(word, 2)
                     if lane % 4 == 0:
                         put2(mb("midq"), qb * 32 + lane // 2, word, word_n)
