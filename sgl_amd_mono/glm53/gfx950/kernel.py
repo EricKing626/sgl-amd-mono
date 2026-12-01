@@ -159,6 +159,7 @@ from .layout import (
     fp8_kv_upper_pair_lane,
     fp8_pe_upper_pair_lane,
     layout,
+    peer_two_shot,
     round_slices,
     sample_wave_batches,
     select_slices,
@@ -2054,8 +2055,7 @@ def build_glm5_monokernel(
             if lane < TOP_K:
                 lds_st(scr, lane, e)
 
-        # one-shot's W - 1 full pushes saturate XGMI only on long rows
-        TWO_SHOT = W > 1 and S > (4 if W > 4 else 8)
+        TWO_SHOT = peer_two_shot(S, W)
 
         def peer_reduce(region, t, residual, out_fn, tile=ROW_TILE):
             """Push BF16 partials to every peer, then sum them in rank order.

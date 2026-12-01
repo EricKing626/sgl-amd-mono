@@ -974,6 +974,37 @@ def test_the_dense_check_reads_the_launch_s_o_proj_partials():
         assert torch.equal(got, want), (epoch, layer)
 
 
+def test_the_dense_check_reads_owner_rank_partials_on_long_rows(monkeypatch):
+    # above 4 rows at TP8 only tile t's owner rank t % 8 holds the tile's partials;
+    # the other ranks' regions hold the owner's result (NaN here)
+    import sglang.srt.distributed.communication_op as comm
+
+    from sgl_amd_mono.glm53.gfx950.config import HIDDEN
+    from sgl_amd_mono.glm53.gfx950.tiles import ROW_TILE
+
+    tp, width, S = 8, 8, 5
+    monkeypatch.setattr(comm, "tensor_model_parallel_all_reduce", lambda t: t)
+    parts = torch.randn(tp, width, HIDDEN).bfloat16()
+    owner = torch.arange(HIDDEN) // ROW_TILE % tp
+    total = torch.zeros(S, HIDDEN)
+    for rank in range(tp):
+        held = torch.where(owner == rank, parts, float("nan")).view(torch.int32)
+        slot = torch.stack([held.view(-1), torch.full_like(held.view(-1), 7)], 1)
+        rt = SimpleNamespace(
+            epoch=torch.tensor([0]),
+            key=SimpleNamespace(tp=tp, launches_per_step=1),
+            width=width,
+            rank=rank,
+            sy={"attn": 0, "_part_stride": slot.numel() * 4},
+            peer=SimpleNamespace(bytes=slot.view(torch.uint8).view(-1)),
+        )
+        total += check.launch_o_proj(SimpleNamespace(rt=rt, layer=0), S)
+    want = torch.zeros(S, HIDDEN)
+    for part in parts[:, :S].float():
+        want += part
+    assert torch.equal(total, want)
+
+
 def test_the_tail_check_catches_a_wrong_final_norm(monkeypatch, caplog):
     # check.tail on one rank: the tail's logits against SGLang's final norm and LM
     # head, and against an f32 tail. A tail whose norm weight is 1% off fails

@@ -160,6 +160,14 @@ def down_x_words(
     )
 
 
+def peer_two_shot(samples: int, tp: int) -> bool:
+    """Whether a launch's TP reduces go through each tile's owner rank (tile % tp),
+    whose region alone holds the tile's partials: one-shot's tp - 1 full pushes
+    saturate XGMI only on long rows."""
+
+    return tp > 1 and samples > (4 if tp > 4 else 8)
+
+
 def dcp_summary_index(source, sample, tile, item, samples, n_uv):
     return ((source * samples + sample) * n_uv + tile) * DCP_SUMMARY_PAIRS + item
 
