@@ -53,7 +53,7 @@ and `NUMERICS` carries the wider `draft.eh.rel`.
 ## Widths by TP size
 
 A step of S rows runs at the smallest built width of at least S rows (`spec.TP_WIDTHS`, `tp_widths`); a step wider
-than the largest runs SGLang's forward. SGLang routes steps of 1 to 8 rows at every TP size (the spec's
+than the largest runs SGLang's forward. SGLang routes steps of 1 to 16 rows at every TP size (the spec's
 `DeviceLimits` widths are not per TP size), so its startup lines list all of them; the build logs the widths it built
 and the routed steps that fall back.
 

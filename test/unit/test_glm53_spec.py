@@ -173,6 +173,9 @@ SPEC_BUILDS = [
     (4, False, [2, 4, 8, 12]),
     (8, True, [2, 4, 8, 12]),
     (4, True, [2, 4, 8, 12]),
+    # TP2 has no NATIVE_FP4_ROWS cap: its one width either way
+    (2, False, [4]),
+    (2, True, [4]),
 ]
 
 
@@ -261,9 +264,11 @@ def test_the_build_launches_only_the_widths_of_its_tp_size_and_experts(
 
 
 def test_tp2_runs_steps_of_up_to_four_rows_at_width_four():
-    # TP2 builds width 4 only (its 2-row indexer launch faults); TP4 and TP8 keep WIDTHS
+    # TP2 builds width 4 only (its 2-row indexer launch faults); TP4 stops at 12 rows
+    # and TP8 keeps WIDTHS
     assert glm53.tp_widths(2) == (4,)
-    assert glm53.tp_widths(4) == glm53.tp_widths(8) == glm53.WIDTHS
+    assert glm53.tp_widths(4) == (2, 4, 8, 12)
+    assert glm53.tp_widths(8) == glm53.WIDTHS
     assert [glm53._width(r, glm53.tp_widths(2)) for r in (1, 2, 3, 4)] == [4] * 4
 
 
@@ -271,7 +276,7 @@ def test_tp2_runs_steps_of_up_to_four_rows_at_width_four():
     "R, tokens", [(5, 1), (8, 1), (2, 4)], ids=["5 decode", "8 decode", "2x4 verify"]
 )
 def test_a_step_past_the_built_widths_runs_the_model_s_forward(R, tokens):
-    # a width-4 build (TP2): SGLang still routes up to 8 rows, and a wider step runs
+    # a width-4 build (TP2): SGLang still routes up to 16 rows, and a wider step runs
     # SGLang's forward
     lm = _Lm()
     built = _built(lm, {}, {(4, k): None for k in KINDS})

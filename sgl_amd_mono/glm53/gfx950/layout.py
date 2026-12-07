@@ -83,7 +83,9 @@ INDEX_CAND_STAGE_CAP = 16384
 # radix digits of the sliced top-k; a row has a slice per this many keys (rounded up),
 # up to the slices that let every row of the launch select in one round of the grid,
 # and past that a slice per INDEX_SEL_SLICE_CAP keys (the radix keys a slice holds in
-# LDS), at most INDEX_SEL_SLICES
+# LDS), at most INDEX_SEL_SLICES. The cap sets the longest row a launch selects in one
+# round: at 256 blocks, 8, 12 and 16 rows take 32, 21 and 16 slices a row, so 512K,
+# 336K and 256K keys; a longer row takes more slices and a second round
 INDEX_SEL_DIGITS = 6
 INDEX_SEL_SLICE_KEYS = 1024
 INDEX_SEL_SLICE_CAP = 16384
