@@ -120,6 +120,8 @@ from .config import (
 )
 from .layout import (
     BLOCKS,
+    COMPACT_LDS_WORDS,
+    COMPACT_ROWS,
     DCP_SUMMARY_PAIRS,
     EH_ARGS,
     FRONT_K_BIG,
@@ -134,6 +136,7 @@ from .layout import (
     INDEX_SEL_ITEMS,
     INDEX_SEL_SLICES,
     INDEX_TILE,
+    LDS_WORDS,
     N_QKV_A,
     N_ROUTER,
     N_ROW_TILES,
@@ -141,6 +144,7 @@ from .layout import (
     QKV_A_TILE,
     ROUTER_TILE,
     ROW_TILE,
+    SAMPLE_ROWS,
     UG_TILE,
     UK_TILE,
     UV_TILE,
@@ -164,6 +168,7 @@ from .layout import (
     round_slices,
     sample_wave_batches,
     select_slices,
+    slice_keys,
     sparse_keys_per_task,
     split_acc_head,
     split_score_column,
@@ -411,7 +416,7 @@ def build_glm5_monokernel(
     # MFMAs once for all of them; the RMSNorm takes NORM_ROWS samples at a time to
     # bound its registers.  Later stages either consume a smaller tensor or use the
     # FP8 representation and therefore fit all samples at once.
-    SAMPLE_TILE = min(S, 8)
+    SAMPLE_TILE = min(S, SAMPLE_ROWS)
     NORM_ROWS = 4
     DN_TILE = dn_tile(S, expert_mxfp4)
     N_DN_TILES = HIDDEN // DN_TILE
@@ -428,9 +433,9 @@ def build_glm5_monokernel(
     # after that common X region because they are simultaneously live in GEMVs.
     SPLIT_X_WORDS = PT_OFF + SPLIT_KEYS * PS
     # a row this launch appends, staged by split as bf16 pairs (latent then k_pe):
-    # above 8 rows past the split tiles, else in the q or reduction region
+    # past COMPACT_ROWS past the split tiles, else in the q or reduction region
     NEW_ROW_WORDS = (KV_LORA + PE_DIM) // 2
-    NEW_ROWS_PAST_SPLIT = S > 8
+    NEW_ROWS_PAST_SPLIT = S > COMPACT_ROWS
     NEW_ROWS_X = (SPLIT_X_WORDS + 3) // 4 * 4
     # Expert jobs (S > 1, X region words): down's FP8 mid, then its products a
     # (row group, row, unit); up/gate writes its expert groups past both and its
@@ -451,24 +456,33 @@ def build_glm5_monokernel(
     # above 4 rows, past the slots: each expert's first pick (row-major), while
     # up/gate finds the step's distinct experts
     FIRST_PICK_OFF = JOB_SLOT_OFF + MOE_GROUPS * S
-    # the tail's and the NextN entry's normed bf16 rows a sweep (all of them up to 8)
-    HEAD_SWEEP_ROWS = EH_SWEEP_ROWS = min(S, 8)
-    X_WORDS = max(
+    # the tail's and the NextN entry's normed bf16 rows a sweep
+    HEAD_SWEEP_ROWS = EH_SWEEP_ROWS = min(S, SAMPLE_ROWS)
+    X_STAGES = max(
         NEW_ROWS_X + S * NEW_ROW_WORDS if NEW_ROWS_PAST_SPLIT else 0,
-        JOB_SLOT_OFF + MOE_GROUPS * S if S > 8 else 0,
+        JOB_SLOT_OFF + MOE_GROUPS * S if S > COMPACT_ROWS else 0,
         FIRST_PICK_OFF + N_EXPERTS if S > 4 and not dense_experts else 0,
         SAMPLE_TILE * HIDDEN // 2,
         S * HIDDEN // 4,
         SPLIT_X_WORDS,
         0 if index_paged else index_max_seq,
-        # the paged top-k selection's keys, bins and list (with 32 heads a rank the
-        # attention's tiles no longer cover it)
-        paged_select_lds(index_max_seq, index_block_size, THREADS)[3] + topk
-        if index_paged
-        else 0,
         down_x_words(S, expert_inter, expert_mxfp4, native_fp4_mfma),
         # the tail's normed rows, or one half of the NextN entry's, of a sweep
         HEAD_SWEEP_ROWS * HIDDEN // 2 if tail or eh_entry else 0,
+    )
+    # the paged top-k selection's keys a slice: as many as the other stages' X region
+    # holds, or (with 32 heads a rank, whose attention tiles do not cover even a row's
+    # keys over every slice) the X region grows to them
+    SEL_SLICE_KEYS = (
+        slice_keys(index_max_seq, S, index_block_size, THREADS, X_STAGES, topk)
+        if index_paged
+        else 0
+    )
+    X_WORDS = max(
+        X_STAGES,
+        paged_select_lds(SEL_SLICE_KEYS, index_block_size)[3] + topk
+        if index_paged
+        else 0,
     )
     assert S == 1 or JOB_SLOT_OFF + MOE_GROUPS * S <= X_WORDS
     # Paged top-k: a 4096-bin histogram, then (key, position) candidates of
@@ -520,10 +534,9 @@ def build_glm5_monokernel(
     PLANNED = index_paged and S > 4
     assert not PLANNED or use_atom_kv_cache
     PLAN_WORDS = (5 + 4 * S + 3) // 4 * 4 if PLANNED else 0
-    # MI355X's 160 KiB a workgroup; up to 8 rows the arena stays within 128 KiB
-    assert WORK_WORDS + PLAN_WORDS <= (32768 if S <= 8 else 40960), (
-        "keep static LDS below the MI355X per-workgroup budget"
-    )
+    assert WORK_WORDS + PLAN_WORDS <= (
+        COMPACT_LDS_WORDS if S <= COMPACT_ROWS else LDS_WORDS
+    ), "keep static LDS below the MI355X per-workgroup budget"
 
     first, acc = {}, 0
     for name, n in stage_tasks(
@@ -2578,8 +2591,8 @@ def build_glm5_monokernel(
                     b_word = n_sel(EH_SWEEP_ROWS) * (HIDDEN // 2) + kc * 32
                     return ("bf16", wv, None, b_word + (lane // 16) * 4)
 
-                # above 8 rows every unit stays in registers for both sweeps
-                pre = [u_eh(c) for c in range(EH_AHEAD if S <= 8 else EH_CPW)]
+                # past one sweep every unit stays in registers for both sweeps
+                pre = [u_eh(c) for c in range(EH_AHEAD if S <= SAMPLE_ROWS else EH_CPW)]
                 if const_expr(tokens):  # e from the pushed embedding rows
                     r_src = _rsrc(cur_pos)
                 else:
@@ -2653,7 +2666,7 @@ def build_glm5_monokernel(
                             )
                     gpu.barrier()
                     stamp("eh", et, 2)
-                    if const_expr(S <= 8):
+                    if const_expr(S <= SAMPLE_ROWS):
                         acc = run_units(u_eh, EH_CPW, EH_AHEAD, pre)
                     else:
                         acc = mma_units([fx.Float32(0.0) for _ in range(4)], pre)
@@ -3026,7 +3039,8 @@ def build_glm5_monokernel(
         # a request's consecutive rows (up to SCORE_ROWS) score its keys together
         SCORE_ROWS = 1 if S == 1 else 2 if S == 2 else 4
         # bits a row of score_groups' first rows: a row index
-        FIRST_BITS = 3 if S <= 8 else 4
+        FIRST_BITS = (max(S, COMPACT_ROWS) - 1).bit_length()
+        assert FIRST_BITS * S <= 64
         PAGE_WORDS = index_block_bytes // 4
         BATCH_PAGES = 8
         BATCH_WORDS = BATCH_PAGES * PAGE_WORDS
@@ -3059,7 +3073,7 @@ def build_glm5_monokernel(
                 pg = leads_r.select(
                     (bound_g + index_block_size - 1) // index_block_size, fx.Int32(0)
                 )
-                slices, _ = select_slices(bound_g, S, fx.min, fx.max)
+                slices, _ = select_slices(bound_g, S, SEL_SLICE_KEYS, fx.min, fx.max)
                 need = fx.min(
                     (pg + SCORE_PAGES - 1) // SCORE_PAGES,
                     fx.max(2 * slices, (pg + RUN_CAP - 1) // RUN_CAP),
@@ -4327,7 +4341,9 @@ def build_glm5_monokernel(
                         # row's slice after the one holding the run's first key
                         seg1 = []
                         for _row, bound_w, _live in rows_w:
-                            _, per_w = select_slices(bound_w, S, fx.min, fx.max)
+                            _, per_w = select_slices(
+                                bound_w, S, SEL_SLICE_KEYS, fx.min, fx.max
+                            )
                             seg1.append((key_lo // per_w + 1) * per_w)
                         second = lane >= 32
                         seg = (
@@ -4555,7 +4571,7 @@ def build_glm5_monokernel(
             # position order, then the prefix's keys above the threshold, then its ties.
             # the keys a slice holds at most, as radix keys in LDS, in chunks of SEL_CHUNK
             SLICE_KEYS, SBINS, STOT, SALIST = paged_select_lds(
-                index_max_seq, index_block_size, THREADS
+                SEL_SLICE_KEYS, index_block_size
             )
             assert SEL_CHUNK == THREADS * INDEX_SEL_ITEMS
             # the scoring runs a slice's keys touch at most, read 16 a pass
@@ -4935,7 +4951,8 @@ def build_glm5_monokernel(
             max_slices = fx.Int32(0)
             for r in range_constexpr(S):
                 max_slices = fx.max(
-                    max_slices, select_slices(index_bound(r), S, fx.min, fx.max)[0]
+                    max_slices,
+                    select_slices(index_bound(r), S, SEL_SLICE_KEYS, fx.min, fx.max)[0],
                 )
             interleave = _uniform(max_slices) * S <= G
             for t in range(start("index_slice"), S * SEL_SLICES, G):
@@ -4943,7 +4960,7 @@ def build_glm5_monokernel(
                 s = interleave.select(t % S, t // SEL_SLICES)
                 c = interleave.select(t // S, t % SEL_SLICES)
                 bound = _uniform(index_bound(s))
-                n_sl, per = select_slices(bound, S, fx.min, fx.max)
+                n_sl, per = select_slices(bound, S, SEL_SLICE_KEYS, fx.min, fx.max)
                 # the timeline's task: the row's slice, whatever the CTA
                 t = s * SEL_SLICES + c
                 if (bound > 0) & (c < n_sl):
