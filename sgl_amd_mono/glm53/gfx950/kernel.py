@@ -2079,6 +2079,48 @@ def build_glm5_monokernel(
 
         TWO_SHOT = peer_two_shot(S, W)
 
+        def tile_pair(t, tile):
+            """This thread's (sample, pair column, row) of tile t's BF16 pairs."""
+            s = tid // (tile // 2)
+            r = (tid % (tile // 2)) * 2
+            return s, r, t * tile + r
+
+        def push_partials(region_base, t, tile, per):
+            """This wave's destination's BF16 partials of tile t, ``per`` elements a
+            store."""
+            item_count = S * tile // per
+            for batch in range_constexpr((item_count + 63) // 64):
+                item = lane + batch * 64
+                if item < item_count:
+                    si = item // (tile // per)
+                    ri = (item % (tile // per)) * per
+                    put_bf(
+                        peer_dst + region_base,
+                        (rank * S + si) * HIDDEN + t * tile + ri,
+                        [lds_ld(outs, si * tile + ri + j) for j in range(per)],
+                        CM_SYS,
+                    )
+
+        def sum_partials(region_base, s, row, residual):
+            """The residual plus every rank's partials of (sample s, row) in this
+            rank's region, summed in rank order."""
+            if const_expr(callable(residual)):
+                r0, r1 = residual(s, row)
+            own = sym + region_base
+            specs = [(own, ((src * S + s) * HIDDEN + row) // 2, 1) for src in range(W)]
+            if const_expr(not callable(residual)):  # packed bf16 pair
+                specs.append((residual, (s * HIDDEN + row) // 2, 1))
+            got = poll(specs, "one-as")
+            parts = [bf2_f32(v[0]) for v in got[:W]]
+            if const_expr(not callable(residual)):
+                r0, r1 = bf2_f32(got[W][0])
+            t0 = fx.Float32(0.0)
+            t1 = fx.Float32(0.0)
+            for src in range_constexpr(W):
+                t0 = t0 + parts[src][0]
+                t1 = t1 + parts[src][1]
+            return r0 + t0, r1 + t1
+
         def peer_reduce(region, t, residual, out_fn, tile=ROW_TILE):
             """Push BF16 partials to every peer, then sum them in rank order.
 
@@ -2093,52 +2135,25 @@ def build_glm5_monokernel(
                 if wave < W:
                     # above 4 rows a destination takes more than 64 pairs: four
                     # elements (two pairs) a 16-byte store halve its passes
-                    per = 4 if S > 4 and tile % 4 == 0 else 2
-                    item_count = S * tile // per
-                    for batch in range_constexpr((item_count + 63) // 64):
-                        item = lane + batch * 64
-                        if item < item_count:
-                            si = item // (tile // per)
-                            ri = (item % (tile // per)) * per
-                            put_bf(
-                                peer_dst + region_base,
-                                (rank * S + si) * HIDDEN + t * tile + ri,
-                                [lds_ld(outs, si * tile + ri + j) for j in range(per)],
-                                CM_SYS,
-                            )
+                    push_partials(
+                        region_base, t, tile, 4 if S > 4 and tile % 4 == 0 else 2
+                    )
                 gpu.barrier()
             if tid < S * tile // 2:
-                s = tid // (tile // 2)
-                r = (tid % (tile // 2)) * 2
-                row = t * tile + r
-                if const_expr(callable(residual)):
-                    r0, r1 = residual(s, row)
-                v0 = lds_ld(outs, s * tile + r)
-                v1 = lds_ld(outs, s * tile + r + 1)
-                if const_expr(W == 1):  # no TP peers: the sum is the local value
-                    parts = [(v0, v1)]
-                    got = []
+                s, r, row = tile_pair(t, tile)
+                if const_expr(W > 1):
+                    out_fn(s, row, *sum_partials(region_base, s, row, residual))
+                else:  # no TP peers: the sum is the local value
+                    if const_expr(callable(residual)):
+                        r0, r1 = residual(s, row)
+                    v0 = lds_ld(outs, s * tile + r)
+                    v1 = lds_ld(outs, s * tile + r + 1)
                     if const_expr(not callable(residual)):
                         got = poll([(residual, (s * HIDDEN + row) // 2, 1)])
-                else:
-                    own = sym + region_base
-                    specs = [
-                        (own, ((src * S + s) * HIDDEN + row) // 2, 1)
-                        for src in range(W)
-                    ]
-                    if const_expr(not callable(residual)):  # packed bf16 pair
-                        specs.append((residual, (s * HIDDEN + row) // 2, 1))
-                    got = poll(specs, "one-as")
-                    parts = [bf2_f32(v[0]) for v in got[:W]]
-                    got = got[W:]
-                if const_expr(not callable(residual)):
-                    r0, r1 = bf2_f32(got[0][0])
-                t0 = fx.Float32(0.0)
-                t1 = fx.Float32(0.0)
-                for src in range_constexpr(W):
-                    t0 = t0 + parts[src][0]
-                    t1 = t1 + parts[src][1]
-                out_fn(s, row, r0 + t0, r1 + t1)
+                        r0, r1 = bf2_f32(got[0][0])
+                    out_fn(
+                        s, row, r0 + (fx.Float32(0.0) + v0), r1 + (fx.Float32(0.0) + v1)
+                    )
 
         def peer_reduce_owner(region_base, t, residual, out_fn, tile):
             """peer_reduce through rank t % W: every rank pushes its partials to
@@ -2147,60 +2162,28 @@ def build_glm5_monokernel(
             of one-shot's peer bytes at the cost of a second hop.  A non-owner's
             region slot `owner` of tile t receives only the result."""
             per = 4 if tile % 4 == 0 else 2
-            item_count = S * tile // per
             owner = t % W
             own = sym + region_base
-
-            def push():
-                for batch in range_constexpr((item_count + 63) // 64):
-                    item = lane + batch * 64
-                    if item < item_count:
-                        si = item // (tile // per)
-                        ri = (item % (tile // per)) * per
-                        put_bf(
-                            peer_dst + region_base,
-                            (rank * S + si) * HIDDEN + t * tile + ri,
-                            [lds_ld(outs, si * tile + ri + j) for j in range(per)],
-                            CM_SYS,
-                        )
-
             if wave == owner:
-                push()
+                push_partials(region_base, t, tile, per)
             gpu.barrier()
             if rank == owner:
                 if tid < S * tile // 2:
-                    s = tid // (tile // 2)
-                    r = (tid % (tile // 2)) * 2
-                    row = t * tile + r
-                    if const_expr(callable(residual)):
-                        r0, r1 = residual(s, row)
-                    specs = [
-                        (own, ((src * S + s) * HIDDEN + row) // 2, 1)
-                        for src in range(W)
-                    ]
-                    if const_expr(not callable(residual)):
-                        specs.append((residual, (s * HIDDEN + row) // 2, 1))
-                    got = poll(specs, "one-as")
-                    parts = [bf2_f32(v[0]) for v in got[:W]]
-                    if const_expr(not callable(residual)):
-                        r0, r1 = bf2_f32(got[W][0])
-                    t0 = fx.Float32(0.0)
-                    t1 = fx.Float32(0.0)
-                    for src in range_constexpr(W):
-                        t0 = t0 + parts[src][0]
-                        t1 = t1 + parts[src][1]
-                    v0, v1 = bf2_f32(bf16_pair(r0 + t0, r1 + t1).bitcast(fx.Int32))
+                    s, r, row = tile_pair(t, tile)
+                    v0, v1 = bf2_f32(
+                        bf16_pair(*sum_partials(region_base, s, row, residual)).bitcast(
+                            fx.Int32
+                        )
+                    )
                     lds_st(outs, s * tile + r, v0)
                     lds_st(outs, s * tile + r + 1, v1)
                     out_fn(s, row, v0, v1)
                 gpu.barrier()
                 if (wave < W) & (wave != owner):
-                    push()
+                    push_partials(region_base, t, tile, per)
             else:
                 if tid < S * tile // 2:
-                    s = tid // (tile // 2)
-                    r = (tid % (tile // 2)) * 2
-                    row = t * tile + r
+                    s, r, row = tile_pair(t, tile)
                     got = poll(
                         [(own, ((owner * S + s) * HIDDEN + row) // 2, 1)], "one-as"
                     )
@@ -7203,9 +7186,9 @@ def build_glm5_monokernel(
                     w_dn + fx.Int64(e) * fx.Int64(DN_W_BYTES),
                     num_records_bytes=live.select(fx.Int32(DN_W_BYTES), fx.Int32(0)),
                 )
-                if const_expr(act_fp4):
-                    # the lane's row's MXFP4 mid at its slot; its route weight weighs
-                    # the column
+                if const_expr(act_fp4 or native_fp4_mfma):
+                    # the lane's row's mid at its slot (MXFP4, or MXFP8 and its
+                    # E8M0s); its route weight weighs the column
                     sb = bo.create_buffer_resource_from_addr(
                         s_dn + fx.Int64(e) * fx.Int64(DN_S_BYTES),
                         num_records_bytes=live.select(
@@ -7214,6 +7197,7 @@ def build_glm5_monokernel(
                     )
                     row = n_sel() * MOE_SLOTS + fx.max(sl, 0)
                     w_row = lds_ld(dnw, row)
+                if const_expr(act_fp4):
                     unit = unit_fp4(
                         wb,
                         sb,
@@ -7228,15 +7212,6 @@ def build_glm5_monokernel(
                     )
                     return unit, live, sl, h
                 if const_expr(native_fp4_mfma):
-                    # the lane's row's MXFP8 mid at its slot and its E8M0s; its route
-                    # weight weighs the column
-                    sb = bo.create_buffer_resource_from_addr(
-                        s_dn + fx.Int64(e) * fx.Int64(DN_S_BYTES),
-                        num_records_bytes=live.select(
-                            fx.Int32(DN_S_BYTES), fx.Int32(0)
-                        ),
-                    )
-                    w_row = lds_ld(dnw, n_sel() * MOE_SLOTS + fx.max(sl, 0))
                     unit = unit_native_mxfp4(
                         wb,
                         sb,
@@ -7291,69 +7266,57 @@ def build_glm5_monokernel(
 
             # FP8 experts: mid block b (a row's slot's 128 intermediates) is quantized
             # once, by wave k of down task t for b = t + k * N_DN_TILES, and every
-            # task reads the FP8 blocks (a quarter of mid's bytes); MXFP4 x MXFP4 alike, to MXFP4
-            # (``quant_mx4``, an eighth of mid's bytes); above 4 rows MXFP8 x MXFP4
-            # alike, to MXFP8 and an E8M0 a 32
+            # task reads the FP8 blocks (a quarter of mid's bytes); MXFP4 x MXFP4
+            # alike, to MXFP4 (``quant_mx4``, an eighth of mid's bytes); above 4
+            # rows MXFP8 x MXFP4 alike, to MXFP8 and an E8M0 a 32
             MID_MXFP8 = DEDUP and native_fp4_mfma and not act_fp4
-            if const_expr(act_fp4):
-                assert DN_BLK <= WAVES * N_DN_TILES
-                qb = t + wave * N_DN_TILES
-                if qb < DN_BLK:
-                    word, code = quant_mx4(*get2(mb("mid"), qb * 128 + lane * 2))
-                    if lane % 4 == 0:
-                        put(mb("midq"), qb * 16 + lane // 4, word)
-                    if lane % 16 == 0:
-                        put(mb("midqs"), qb * 4 + lane // 16, code)
-            elif const_expr(not expert_mxfp4):
-                assert DN_BLK <= WAVES * N_DN_TILES
-                qb = t + wave * N_DN_TILES
-                if qb < DN_BLK:
-                    m0, m1 = get2(mb("mid"), qb * 128 + lane * 2)
-                    q0, q1, qs = quant_scaled(m0, m1)
-                    w8 = (
-                        fx.Int32(
-                            rocdl.cvt_pk_fp8_f32(T.i32, q0, q1, fx.Int32(0), False)
-                        )
-                        & 0xFFFF
-                    )
-                    word = w8 | (_xshfl(w8, 1) << 16)  # even lanes: bytes 2 lane .. + 3
-                    word_n = _xshfl(word, 2)
-                    if lane % 4 == 0:
-                        put2(mb("midq"), qb * 32 + lane // 2, word, word_n)
-                    if lane == 0:
-                        put(mb("midqs"), qb, qs)
-            elif const_expr(MID_MXFP8):
-                assert DN_BLK <= WAVES * N_DN_TILES
-                # CTAs past their last up/gate round get here early: wave 0 waits
-                # on every other up/gate tile of the task's blocks, one pair a lane,
-                # so eight waves do not spin on whole blocks meanwhile
-                pre_poll(
-                    64,
-                    lambda j: (
-                        mb("mid"),
-                        fx.min(t + (j % WAVES) * N_DN_TILES, DN_BLK - 1) * 128
-                        + (j // WAVES) * (128 // (64 // WAVES))
-                        + 128 // (64 // WAVES)
-                        - 1,
-                    ),
+
+            def put_fp8_mid(qb, q0, q1):
+                """Block qb's FP8 words, from this lane's pair of values."""
+                w8 = (
+                    fx.Int32(rocdl.cvt_pk_fp8_f32(T.i32, q0, q1, fx.Int32(0), False))
+                    & 0xFFFF
                 )
+                word = w8 | (_xshfl(w8, 1) << 16)  # even lanes: values 2 lane .. + 3
+                word_n = _xshfl(word, 2)
+                if lane % 4 == 0:
+                    put2(mb("midq"), qb * 32 + lane // 2, word, word_n)
+
+            if const_expr(act_fp4 or not expert_mxfp4 or MID_MXFP8):
+                assert DN_BLK <= WAVES * N_DN_TILES
+                if const_expr(MID_MXFP8):
+                    # CTAs past their last up/gate round get here early: wave 0
+                    # waits on every other up/gate tile of the task's blocks, one
+                    # pair a lane, so eight waves do not spin on whole blocks
+                    # meanwhile
+                    pre_poll(
+                        64,
+                        lambda j: (
+                            mb("mid"),
+                            fx.min(t + (j % WAVES) * N_DN_TILES, DN_BLK - 1) * 128
+                            + (j // WAVES) * (128 // (64 // WAVES))
+                            + 128 // (64 // WAVES)
+                            - 1,
+                        ),
+                    )
                 qb = t + wave * N_DN_TILES
                 if qb < DN_BLK:
-                    q0, q1, qs = quant_mxfp8(*get2(mb("mid"), qb * 128 + lane * 2))
-                    w8 = (
-                        fx.Int32(
-                            rocdl.cvt_pk_fp8_f32(T.i32, q0, q1, fx.Int32(0), False)
-                        )
-                        & 0xFFFF
-                    )
-                    word = w8 | (
-                        _xshfl(w8, 1) << 16
-                    )  # even lanes: values 2 lane .. + 3
-                    word_n = _xshfl(word, 2)
-                    if lane % 4 == 0:
-                        put2(mb("midq"), qb * 32 + lane // 2, word, word_n)
-                    if lane % 16 == 0:
-                        put(mb("midqs"), qb * 4 + lane // 16, qs)
+                    if const_expr(act_fp4):
+                        word, code = quant_mx4(*get2(mb("mid"), qb * 128 + lane * 2))
+                        if lane % 4 == 0:
+                            put(mb("midq"), qb * 16 + lane // 4, word)
+                        if lane % 16 == 0:
+                            put(mb("midqs"), qb * 4 + lane // 16, code)
+                    elif const_expr(not expert_mxfp4):
+                        q0, q1, qs = quant_scaled(*get2(mb("mid"), qb * 128 + lane * 2))
+                        put_fp8_mid(qb, q0, q1)
+                        if lane == 0:
+                            put(mb("midqs"), qb, qs)
+                    else:
+                        q0, q1, qs = quant_mxfp8(*get2(mb("mid"), qb * 128 + lane * 2))
+                        put_fp8_mid(qb, q0, q1)
+                        if lane % 16 == 0:
+                            put(mb("midqs"), qb * 4 + lane // 16, qs)
             # the routing is known before up/gate: the first weight batch loads
             # before the mid wait (above 4 rows only with the expert groups)
             if const_expr(DEDUP):
@@ -7375,38 +7338,19 @@ def build_glm5_monokernel(
                 ),
                 mark=("down", t),
             )
-            if const_expr(act_fp4):
-                # every (row, slot) block's MXFP4 words (row-major) and E8M0 codes
+            if const_expr(act_fp4 or MID_MXFP8):
+                # every (row, slot) block's mid words (MXFP4 row-major, or MXFP8
+                # two a load) and its E8M0 codes
+                QW = 2 if MID_MXFP8 else 1
                 Q_LD = (DN_BLK * 16 + THREADS - 1) // THREADS
                 C_LD = (DN_BLK * 4 + THREADS - 1) // THREADS
                 got = poll(
                     [
-                        (mb("midq"), fx.min(tid + i * THREADS, DN_BLK * 16 - 1), 1)
-                        for i in range(Q_LD)
-                    ]
-                    + [
-                        (mb("midqs"), fx.min(tid + i * THREADS, DN_BLK * 4 - 1), 1)
-                        for i in range(C_LD)
-                    ]
-                )
-                stamp("down", t, 2)
-                for i in range_constexpr(Q_LD):
-                    if tid + i * THREADS < DN_BLK * 16:
-                        lds_st(xs, tid + i * THREADS, got[i][0].bitcast(fx.Float32))
-                for i in range_constexpr(C_LD):
-                    if tid + i * THREADS < DN_BLK * 4:
-                        lds_st(
-                            misc,
-                            tid + i * THREADS,
-                            got[Q_LD + i][0].bitcast(fx.Float32),
+                        (
+                            mb("midq"),
+                            fx.min(tid + i * THREADS, DN_BLK * 16 - 1) * QW,
+                            QW,
                         )
-            elif const_expr(MID_MXFP8):
-                # every block's MXFP8 words, two a load, and its E8M0s
-                Q_LD = (DN_BLK * 16 + THREADS - 1) // THREADS
-                C_LD = (DN_BLK * 4 + THREADS - 1) // THREADS
-                got = poll(
-                    [
-                        (mb("midq"), fx.min(tid + i * THREADS, DN_BLK * 16 - 1) * 2, 2)
                         for i in range(Q_LD)
                     ]
                     + [
@@ -7418,11 +7362,11 @@ def build_glm5_monokernel(
                 for i in range_constexpr(Q_LD):
                     j = tid + i * THREADS
                     if j < DN_BLK * 16:
-                        for e in range_constexpr(2):
-                            w = j * 2 + e
+                        for e in range_constexpr(QW):
+                            w = j * QW + e
                             lds_st(
                                 xs,
-                                mxfp8_mid(w // 32) + w % 32,
+                                mxfp8_mid(w // 32) + w % 32 if MID_MXFP8 else w,
                                 got[i][e].bitcast(fx.Float32),
                             )
                 for i in range_constexpr(C_LD):
