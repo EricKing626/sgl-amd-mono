@@ -115,7 +115,7 @@ SGLANG_READS = {
         "is_draft_extend_v2",
         "is_decode",
     ),
-    "srt/sampling/sampling_batch_info.py": ("is_all_greedy",),
+    "srt/sampling/sampling_batch_info.py": ("facts", "all_greedy"),
     "srt/speculative/*.py": (
         "hidden_states",
         "dsa_topk_indices",
@@ -205,6 +205,13 @@ def _is_capturing() -> bool:
     return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
 
 
+def _all_greedy(info) -> bool:
+    facts = getattr(info, "facts", None)
+    if facts is None:  # SGLang before sgl-project/sglang#53649
+        return info.is_all_greedy
+    return facts.all_greedy
+
+
 class _Standard:
     """A draft on SGLang's path."""
 
@@ -228,9 +235,10 @@ class _Draft:
         self.epochs = epochs
         self.cos, self.sin = cos, sin
         self.max_position = max_position
-        # a draft extend's rows (whole requests, each at its own width), a draft
-        # decode step's at most
+        # the draft extend widths built (whole requests; none if no routed extend
+        # fits the TP size's widths), and a draft decode step's rows at most
         self.extend_widths = frozenset(w for k, w in ops if k == "index")
+        self.max_extend = max(self.extend_widths, default=0)
         self.decode_widths = tuple(sorted(w for k, w in ops if k == "shared"))
         self.max_decode = self.decode_widths[-1]
         self.extend_rows = _tokens_per_request(lm)
@@ -286,6 +294,8 @@ class _Draft:
         if R < 1:
             return None
         if mode.is_draft_extend_v2():
+            # only at a built width: at TP2 (width 4 only) a 1-request extend of 2
+            # draft tokens is 2 rows, and runs SGLang's path
             if n == R * self.extend_rows and n in self.extend_widths:
                 return "index", n
             return None
@@ -293,7 +303,7 @@ class _Draft:
             # a draft decode that samples its proposal (under rejection sampling, a
             # batch not all greedy) runs SGLang's path
             info = fb.sampling_info
-            if self.rejection_sampling and info is not None and not info.is_all_greedy:
+            if self.rejection_sampling and info is not None and not _all_greedy(info):
                 return None
             return "shared", target._width(n, self.decode_widths)
         return None
@@ -348,7 +358,7 @@ class _Draft:
         backend = get_attn_backend().decode_attention_backend_str
         if backend not in DRAFT_ATTENTION_BACKENDS:
             raise ValueError(
-                f"--monokernel-backend: {SPEC.name} needs a draft attention backend "
+                f"monokernel {SPEC.name} needs a draft attention backend "
                 f"in {sorted(DRAFT_ATTENTION_BACKENDS)}, this {mode} step's is "
                 f"{backend!r}"
             )
@@ -564,14 +574,20 @@ def _build(model, hf_config, ctx):
     max_seq = -(-context_len // INDEX_KEYS_PER_TASK) * INDEX_KEYS_PER_TASK
     kv_fp8 = get_model().kv_cache_dtype == "fp8_e4m3"
     allowed = target.tp_widths(p.tp_size)
+    cap = max(allowed)
     # SGLang routes every multiple of the draft tokens. A launch takes any rows up
     # to 4, even rows up to 8 (odd rows past 4 do not trace: the kernel asserts
     # them), and past 8 only a width of this TP size (the kernel checks run 12 and
-    # 16). A draft extend runs at its own rows, so the other extends run SGLang's
-    # path. The target's native_fp4 cap does not apply: the NextN layer's experts
-    # are not native_fp4 (nextn below)
+    # 16). A TP size whose widths are not the leading ones (TP2 builds width 4
+    # alone) extends at its widths only. A draft extend runs at its own rows, so
+    # the other extends run SGLang's path. The target's native_fp4 cap does not
+    # apply: the NextN layer's experts are not native_fp4 (nextn below)
+    leading = allowed == tuple(w for w in target.WIDTHS if w <= cap)
     extend_widths = sorted(
-        w for w in ctx.widths if w <= 4 or (w <= 8 and w % 2 == 0) or w in allowed
+        w
+        for w in ctx.widths
+        if w <= cap
+        and (w in allowed or (leading and (w <= 4 or (w <= 8 and w % 2 == 0))))
     )
     # a draft decode step of 5 to 8 rows runs SGLang's path: the NextN shared launch
     # at 8 rows faulted in a kernel check (a process of several launches, not alone)
@@ -648,7 +664,7 @@ def _build(model, hf_config, ctx):
         "to %d rows run the NextN launches, routed by the spec's wrapper of the "
         "draft's forward; each key logs 'runs the MTP draft step' at its first launch",
         SPEC.name,
-        extend_widths,
+        extend_widths or "no",
         max(decode_widths),
     )
     return draft

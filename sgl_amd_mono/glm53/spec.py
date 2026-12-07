@@ -31,6 +31,7 @@ one bf16 rotary table, and the dense layers' MLPs as expert-shaped slices.
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 from typing import Optional
 
@@ -59,18 +60,23 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.glm53 import HF_CONFIG
 
+logger = logging.getLogger(__name__)
+
 # kernel widths; a step of fewer rows runs at the next width, the rest pad rows (a
 # one-row launch never completes on gfx950)
 WIDTHS = (2, 4, 8, 12, 16)
 ROWS = tuple(range(1, max(WIDTHS) + 1))
-TP_SIZES = (4, 8)
-# the launch widths at a TP size, if not WIDTHS: at TP4 (16 heads a rank) a 16-row
-# launch outgrows the LDS, so a step past 12 rows runs SGLang's path
-TP_WIDTHS = {4: (2, 4, 8, 12)}
+TP_SIZES = (2, 4, 8)
+# the launch widths at a TP size, if not WIDTHS: at TP2 (32 heads, 1024 expert rows a
+# rank) an 8-row MoE's mids and down products outgrow the LDS, and the indexer launch
+# below 4 rows faults, so its steps of 1 to 4 rows run at width 4; at TP4 (16 heads a
+# rank) a 16-row launch outgrows the LDS, so a step past 12 rows runs SGLang's path
+TP_WIDTHS = {2: (4,), 4: (2, 4, 8, 12)}
 # the rows MXFP4 experts on MXFP8 rows (GLM-5.2, the FP4 MFMA) launch up to at a TP
 # size: past them the launches do not beat SGLang's path (100K keys, 4 rows a
 # request, ms a token: TP8 12 rows 3.17 against 3.97, 16 rows 4.11 against 4.13;
-# TP4 12 rows 4.47 against 4.81)
+# TP4 12 rows 4.47 against 4.81). A TP size that is not here launches them at every
+# width it has
 NATIVE_FP4_ROWS = {4: 12, 8: 12}
 
 
@@ -78,7 +84,8 @@ def tp_widths(tp: int, native_fp4: bool = False) -> tuple:
     widths = TP_WIDTHS.get(tp, WIDTHS)
     if not native_fp4:
         return widths
-    return tuple(w for w in widths if w <= NATIVE_FP4_ROWS[tp])
+    cap = NATIVE_FP4_ROWS.get(tp, max(widths))
+    return tuple(w for w in widths if w <= cap)
 
 
 # SGLang's DSA cache on ROCm: 64-token pages
@@ -768,6 +775,20 @@ def _build(model, hf_config, ctx) -> _Built:
         for (rw, _), rt in runtimes.items():
             if rw == w:
                 rt.precompile()
+    # SGLang's startup lines list every routed row count (the spec's widths are not
+    # per TP size): say which ones this TP size's launches take
+    fallback = sorted(r for r in ctx.widths if r > cap)
+    logger.info(
+        "monokernel %s: TP%d builds the launches at widths %s; steps of up to %d "
+        "rows run them%s",
+        SPEC.name,
+        p.tp_size,
+        widths,
+        cap,
+        f", and the routed steps of {fallback} rows run SGLang's forward"
+        if fallback
+        else "",
+    )
     return _Built(
         model,
         layers,
