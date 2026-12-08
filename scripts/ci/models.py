@@ -273,7 +273,7 @@ MODELS = {
         "kernel_tests": [],
         "e2e_tests": ["test/e2e/test_glm53_server.py"],
         "microbench": [
-            "torchrun --nproc-per-node 8 test/kernels/glm53/time_layers.py --kind model --rows 2,4,8 --mxfp4 --native-fp4"
+            "torchrun --nproc-per-node 8 test/kernels/glm53/time_layers.py --kind model --rows 2,4,8,12 --mxfp4 --native-fp4"
         ],
         "evals": TEXT_EVALS,
         # decode steps of up to 8 rows

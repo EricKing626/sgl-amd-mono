@@ -3,7 +3,8 @@
 spec builds at that TP size: each launch kind finishes on every rank with no error
 word and the same output, on the bf16 and the E4M3 MLA cache, and writes exactly its
 live rows' cache rows (none of a pad row's); a step of 2 to 4 requests' verify rows
-equals a 4-row launch of each request (FP8 and MXFP4 MLPs); a graph of the model
+equals a 4-row launch of each request (FP8 and MXFP4 MLPs, and MXFP4 experts on
+MXFP8 rows up to the rows they are served at); a graph of the model
 order's first launches, and of layer 0, the dense layers, the first MoE layers and
 the tail, replays the eager step bitwise, for one request a row and for verify rows;
 every selected token of a row past 2048 keys is a pair tagged with its indexer
@@ -110,8 +111,15 @@ class TestMonoGlm53Kernels(CustomTestCase):
     def test_a_wide_step_s_rows_equal_4_row_launches_on_them(self):
         # each run of 4 rows of a wider step against a 4-row launch on them, bitwise:
         # one request a row (decode, the CI recipe's step) and 4 verify rows a
-        # request, on the bf16 and the E4M3 MLA cache, and on FP8 and MXFP4 MLPs
-        for kv, mlp in (("bf16", ()), ("fp8", ()), ("fp8", ("--mxfp4",))):
+        # request, on the bf16 and the E4M3 MLA cache, and on FP8 and MXFP4 MLPs; and
+        # GLM-5.2's MXFP4 experts on MXFP8 rows, whose wide steps' down (DEDUP)
+        # against the 4-row launch's per-row one, up to the rows they are served at
+        for kv, mlp, cap in (
+            ("bf16", (), None),
+            ("fp8", (), None),
+            ("fp8", ("--mxfp4",), None),
+            ("fp8", ("--mxfp4", "--native-fp4"), glm53.NATIVE_FP4_ROWS),
+        ):
             self._check(
                 "--kind",
                 "model",
@@ -124,6 +132,7 @@ class TestMonoGlm53Kernels(CustomTestCase):
                 "--split-check",
                 "4",
                 *mlp,
+                max_rows=cap,
             )
 
     def test_dense_mlp_within_its_bounds(self):
