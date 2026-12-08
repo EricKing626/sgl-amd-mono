@@ -68,10 +68,9 @@ At TP 4 a rank has 16 attention heads, and a 16-row launch's LDS arena outgrows 
 MXFP8 rows (the FP4 MFMA, `native_fp4`) launch up to 12 rows at either TP size (`spec.NATIVE_FP4_ROWS`): a wider step
 (100K keys) is no faster than SGLang's path.
 
-The NextN draft runs its extends of whole requests on the launches at their own rows: any rows up to 4, even rows up
-to 8, and past 8 the TP size's widths (an extend of 5 or 7 rows, or a 9-row extend of 3 requests of 3 tokens, runs
-SGLang's forward: above 4 rows a launch has even rows). It runs its decode steps of up to 4 rows on the launches; a
-draft decode step of 5 or more rows runs SGLang's forward.
+The NextN draft runs its extends of whole requests on the launches as the target runs its verify steps: an extend of
+rows that are not a width runs at the next one, with pad rows, and one past the TP size's cap runs SGLang's forward.
+It runs its decode steps of up to 4 rows on the launches; a draft decode step of 5 or more rows runs SGLang's forward.
 
 TP 2 serves only the MXFP4 checkpoint (`amd/GLM-5.3-Quark-MXFP4-AttnFP8`), the only one that fits on two GPUs, and
 builds width 4 only:

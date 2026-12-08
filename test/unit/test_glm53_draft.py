@@ -196,6 +196,16 @@ def test_tp4_launches_up_to_four_rows():
     assert launched == [("DECODE", 4)]
 
 
+def test_a_draft_extend_between_kernel_widths_launches_at_the_next_width():
+    # EAGLE 5-1-6 extends 6 rows a request; only the kernel widths have launches
+    lm, _, launched = _wrapped(draft_tokens=6)
+    fb = _step("DRAFT_EXTEND_V2", 1, 6)
+    assert lm.forward(fb.input_ids, "p", fb) == ("launched", ("index", 8))
+    assert launched == [("DRAFT_EXTEND_V2", 1)]
+    fb = _step("DRAFT_EXTEND_V2", 2, 12)
+    assert lm.forward(fb.input_ids, "p", fb) == "the model's forward"
+
+
 def test_tp2_runs_a_draft_extend_only_at_a_built_width():
     # TP2 builds width 4 only. With 2 draft tokens SGLang routes draft extends of 2,
     # 4, 6 and 8 rows: a 1-request extend (2 rows) has no launch, and runs SGLang's
@@ -464,9 +474,9 @@ class _Runtime:
 
 
 # SGLang's widths for the draft: every multiple of the draft tokens up to 16 rows
-# (sglang/srt/kernel_plugins/amd/binding.py); the launches take any rows up to 4,
-# even rows up to 8, and past 8 the TP size's widths (12 and 16 at TP8, 12 at TP4).
-# No extend of 5 or 7 draft tokens runs a launch.
+# (sglang/srt/kernel_plugins/amd/binding.py); an extend runs at the next kernel
+# width of its rows, up to the TP size's cap (16 at TP8, 12 at TP4), and TP2 only
+# at the width it builds.
 def _routed(tokens: int) -> tuple:
     return tuple(range(tokens, 17, tokens))
 
@@ -474,16 +484,16 @@ def _routed(tokens: int) -> tuple:
 BUILDS = [
     (8, _routed(4), 4, [4, 8, 12, 16], [2, 4]),
     (4, _routed(4), 4, [4, 8, 12], [2, 4]),
-    (8, _routed(3), 3, [3, 6, 12], [2, 4]),
-    (4, _routed(3), 3, [3, 6, 12], [2, 4]),
-    (8, _routed(2), 2, [2, 4, 6, 8, 12, 16], [2, 4]),
-    (4, _routed(2), 2, [2, 4, 6, 8, 12], [2, 4]),
-    (8, _routed(5), 5, [], [2, 4]),
-    (4, _routed(5), 5, [], [2, 4]),
-    (8, _routed(6), 6, [6, 12], [2, 4]),
-    (4, _routed(6), 6, [6, 12], [2, 4]),
-    (8, _routed(7), 7, [], [2, 4]),
-    (4, _routed(7), 7, [], [2, 4]),
+    (8, _routed(3), 3, [4, 8, 12, 16], [2, 4]),
+    (4, _routed(3), 3, [4, 8, 12], [2, 4]),
+    (8, _routed(2), 2, [2, 4, 8, 12, 16], [2, 4]),
+    (4, _routed(2), 2, [2, 4, 8, 12], [2, 4]),
+    (8, _routed(5), 5, [8, 12, 16], [2, 4]),
+    (4, _routed(5), 5, [8, 12], [2, 4]),
+    (8, _routed(6), 6, [8, 12], [2, 4]),
+    (4, _routed(6), 6, [8, 12], [2, 4]),
+    (8, _routed(7), 7, [8, 16], [2, 4]),
+    (4, _routed(7), 7, [8], [2, 4]),
     # TP2 builds width 4 only
     (2, (4, 8), 4, [4], [4]),
     (2, (2, 4, 6, 8), 2, [4], [4]),
