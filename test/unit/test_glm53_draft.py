@@ -621,9 +621,12 @@ def test_the_build_runs_the_nextn_launches_and_installs_the_wrapper(
     # every draft extend of whole requests runs a built launch or SGLang's path
     draft.extend_rows = tokens
     for R in range(1, 16 // tokens + 1):
-        kind = draft._kind(_step("DRAFT_EXTEND_V2", R, R * tokens))
-        if R * tokens in extend:
-            assert kind == ("index", R * tokens) and kind in draft.ops
+        rows = R * tokens
+        kind = draft._kind(_step("DRAFT_EXTEND_V2", R, rows))
+        # an extend runs at the next kernel width of its rows, if that was built
+        width = glm53._width(rows)
+        if rows <= max(extend, default=0) and width in extend:
+            assert kind == ("index", width) and kind in draft.ops
         else:
             assert kind is None
 
